@@ -1120,6 +1120,16 @@ fn decode_and_wrap(
         .total_duration()
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
+    let is_mp4 = file_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
+    if is_mp4
+        && request.duration > 0.0
+        && (duration <= 0.0 || (request.duration - duration).abs() > 3.0)
+    {
+        duration = request.duration;
+    }
     if duration <= 0.0 && request.duration <= 0.0 {
         if let Ok(tagged) = lofty::read_from_path(&file_path) {
             duration = tagged.properties().duration().as_secs_f64();

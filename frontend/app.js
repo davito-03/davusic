@@ -1240,20 +1240,28 @@ const nativeAudio = {
 
 let activeEngine = null;
 function usesBrowserAudio(track) {
+  if (!IS_TAURI) return true;
   if (!track) return MOBILE_PREVIEW;
-  return track.source === 'demo' || track.source === 'blob' || MOBILE_PREVIEW || String(track.src || '').startsWith('blob:');
+  return track.source === 'demo' || track.source === 'blob' || String(track.src || '').startsWith('blob:');
+}
+function fallbackEngine() {
+  return usesBrowserAudio(currentTrack()) ? browserAudio : nativeAudio;
 }
 const deviceAudio = {
-  load(track) {
-    activeEngine = usesBrowserAudio(track) ? browserAudio : nativeAudio;
+  async load(track) {
+    const nextEngine = usesBrowserAudio(track) ? browserAudio : nativeAudio;
+    if (activeEngine && activeEngine !== nextEngine) {
+      try { await activeEngine.stop(); } catch (_) {}
+    }
+    activeEngine = nextEngine;
     return activeEngine.load(track);
   },
-  pause() { return (activeEngine || (MOBILE_PREVIEW ? browserAudio : nativeAudio)).pause(); },
-  resume() { return (activeEngine || (MOBILE_PREVIEW ? browserAudio : nativeAudio)).resume(); },
-  stop() { return (activeEngine || (MOBILE_PREVIEW ? browserAudio : nativeAudio)).stop(); },
-  seek(seconds) { return (activeEngine || (MOBILE_PREVIEW ? browserAudio : nativeAudio)).seek(seconds); },
-  volume(value) { return (activeEngine || (MOBILE_PREVIEW ? browserAudio : nativeAudio)).volume(value); },
-  read() { return (activeEngine || (MOBILE_PREVIEW ? browserAudio : nativeAudio)).read(); },
+  pause() { return (activeEngine || fallbackEngine()).pause(); },
+  resume() { return (activeEngine || fallbackEngine()).resume(); },
+  stop() { return (activeEngine || fallbackEngine()).stop(); },
+  seek(seconds) { return (activeEngine || fallbackEngine()).seek(seconds); },
+  volume(value) { return (activeEngine || fallbackEngine()).volume(value); },
+  read() { return (activeEngine || fallbackEngine()).read(); },
 };
 
 const engine = IS_TAURI ? deviceAudio : browserAudio;
@@ -2010,17 +2018,21 @@ let onlineSearchToken = 0;
 let onlineSearchTimer = 0;
 let ytdlpToolsPromise = null;
 
+function hasStreamingBackend(tools = state.import.tools) {
+  return IS_TAURI && Boolean(!tools || tools.streaming_ready || tools.ytdlp);
+}
+
 function onlineSearchBlock(query) {
   const online = state.ui.onlineSearch || {};
   const same = fold(online.query) === fold(query);
   const results = same ? (online.results || []) : [];
   const loading = same && online.loading;
   const error = same ? (online.error || '') : '';
-  const blocked = IS_TAURI && state.import.tools && !state.import.tools.ytdlp;
+  const blocked = IS_TAURI && state.import.tools && !hasStreamingBackend();
   if (!IS_TAURI) {
     return `<section class="search-results-section">
       ${sectionHead('En línea', 'Disponible en la <em>app</em>', '')}
-      <div class="inline-empty">La búsqueda en YouTube y el streaming están en la app de escritorio.</div>
+      <div class="inline-empty">La búsqueda en YouTube y el streaming están disponibles en la app instalada.</div>
     </section>`;
   }
   if (blocked) {
@@ -2081,12 +2093,12 @@ async function runOnlineSearch(query, token) {
   try {
     await refreshYtdlpTools(false);
     if (token !== onlineSearchToken) return;
-    if (!state.import.tools?.ytdlp) {
+    if (!hasStreamingBackend()) {
       state.ui.onlineSearch = {
         query: q,
         loading: false,
         results: [],
-        error: 'yt-dlp no está instalado. Instálalo para buscar y streamear canciones.',
+        error: 'No hay un motor de streaming disponible en este dispositivo.',
         settled: true,
       };
     } else {
@@ -2171,7 +2183,7 @@ function renderSearch(query) {
   const onlinePending = state.ui.onlineSearch.loading && fold(state.ui.onlineSearch.query) === fold(q);
   if (!total && !onlinePending) {
     return `<div class="search-head"><div><div class="eyebrow">Buscar</div><h1>Resultados para <span>${esc(q)}</span></h1><p>Tu biblioteca y YouTube, en el mismo sitio.</p></div></div>
-      <div class="search-no-results">${icon('search')}<h2>Nada por aquí</h2><p>Prueba con otro título o artista. Si yt-dlp está listo, la búsqueda en línea aparece debajo.</p></div>
+      <div class="search-no-results">${icon('search')}<h2>Nada por aquí</h2><p>Prueba con otro título o artista. La búsqueda en línea aparece debajo.</p></div>
       ${onlineSearchBlock(q)}`;
   }
   const topIsOnline = top && online[0] && top.id === online[0].id;
@@ -2977,7 +2989,7 @@ let queuedNextPair = '';
 
 function clearBackendNextQueue() {
   queuedNextPair = '';
-  if (IS_TAURI && !MOBILE_PREVIEW) {
+  if (IS_TAURI) {
     inv('clear_next_track').catch(() => {});
   }
 }
@@ -3043,9 +3055,9 @@ function prefetchUpcoming() {
   const next1 = nextTracks[0];
   ensureLyrics(next1, { render: false }).catch(() => {});
 
-  if (!IS_TAURI || MOBILE_PREVIEW) return;
+  if (!IS_TAURI) return;
   const cur = currentTrack();
-  if (p.playing && cur && cur.source !== 'demo' && next1.source !== 'demo') {
+  if (p.playing && cur && !usesBrowserAudio(cur) && !usesBrowserAudio(next1)) {
     const pairKey = `${cur.id}->${next1.id}`;
     if (queuedNextPair !== pairKey) {
       queuedNextPair = pairKey;
@@ -4434,7 +4446,7 @@ function handleAudioSettingsEvent(event) {
 }
 
 function renderAudioEngineControls() {
-  if (!IS_TAURI || MOBILE_PREVIEW) return '';
+  if (!IS_TAURI) return '';
   const audio = state.ui.audio;
   const s = audio.settings;
   const devices = audio.devices || [];
@@ -4449,11 +4461,24 @@ function renderAudioEngineControls() {
   const crossfade = Number(s.crossfade_secs) || 0;
   const eqBands = Array.isArray(s.eq_bands) && s.eq_bands.length === 5 ? s.eq_bands : [0, 0, 0, 0, 0];
   const presetId = matchingEqPreset(eqBands);
-  return `
+  const deviceRow = IS_MOBILE ? '' : `
     <div class="settings-row">
       <div class="settings-row__copy"><strong>Salida de audio</strong><span>${audio.activeDevice ? `Activa: ${esc(audio.activeDevice)}` : 'Cambia de tarjeta o auriculares sin reiniciar Davusic.'}</span></div>
       <div class="settings-row__control"><select class="audio-select" data-audio-device aria-label="Salida de audio">${deviceOptions.join('')}</select></div>
-    </div>
+    </div>`;
+  const codecRow = IS_MOBILE ? '' : `
+    <div class="settings-row">
+      <div class="settings-row__copy"><strong>Códec de streaming YouTube</strong><span>Elige entre compatibilidad AAC/M4A o eficiencia Opus cuando yt-dlp descargue audio.</span></div>
+      <div class="settings-row__control">
+        <select class="audio-select" data-audio-yt-codec aria-label="Códec YouTube">
+          <option value="auto" ${s.youtube_codec === 'auto' ? 'selected' : ''}>Automático (M4A → Opus)</option>
+          <option value="opus" ${s.youtube_codec === 'opus' ? 'selected' : ''}>Priorizar Opus / WebM</option>
+          <option value="m4a" ${s.youtube_codec === 'm4a' ? 'selected' : ''}>Priorizar M4A / AAC</option>
+        </select>
+      </div>
+    </div>`;
+  return `
+    ${deviceRow}
     <div class="settings-row">
       <div class="settings-row__copy"><strong>Transición entre pistas</strong><span>0 s activa gapless nativo sin pausas; de 0.5 a 8 s funde suavemente.</span></div>
       <div class="settings-row__control">
@@ -4473,16 +4498,7 @@ function renderAudioEngineControls() {
         </select>
       </div>
     </div>
-    <div class="settings-row">
-      <div class="settings-row__copy"><strong>Códec de streaming YouTube</strong><span>Elige entre compatibilidad AAC/M4A o eficiencia Opus cuando yt-dlp descargue audio.</span></div>
-      <div class="settings-row__control">
-        <select class="audio-select" data-audio-yt-codec aria-label="Códec YouTube">
-          <option value="auto" ${s.youtube_codec === 'auto' ? 'selected' : ''}>Automático (M4A → Opus)</option>
-          <option value="opus" ${s.youtube_codec === 'opus' ? 'selected' : ''}>Priorizar Opus / WebM</option>
-          <option value="m4a" ${s.youtube_codec === 'm4a' ? 'selected' : ''}>Priorizar M4A / AAC</option>
-        </select>
-      </div>
-    </div>
+    ${codecRow}
     <div class="settings-row">
       <div class="settings-row__copy"><strong>Ecualizador de 5 bandas</strong><span>Procesado nativo en tiempo real (${EQ_BAND_LABELS.join(' · ')}).</span></div>
       <div class="settings-row__control"><button class="switch ${s.eq_enabled ? 'is-on' : ''}" data-eq-toggle role="switch" aria-checked="${s.eq_enabled ? 'true' : 'false'}" aria-label="Ecualizador"></button></div>
@@ -4633,7 +4649,7 @@ function renderSettings() {
       <div class="settings-about__brand">
         <img src="assets/logo.png" alt="">
         <strong>Davusic</strong>
-        <span>v0.1.4</span>
+        <span>v0.1.5</span>
       </div>
       <p>Reproductor local-first pensado para tu escritorio, sin nube propia y sin ruido.</p>
       <div class="privacy-line">${icon('check')}<span>Hecho con Rust, Tauri y cariño por la música</span></div>
@@ -6881,7 +6897,7 @@ function spotifyConnectedMarkup() {
     <button type="button" class="link-btn spotify-danger" data-spotify-logout>${icon('x')} Desconectar</button>
   </div>
   ${spotifyAlertMarkup()}
-  <div class="spotify-footnote">${icon('shield')}<span>Davusic solo guarda tokens y metadatos. Al reproducir, streamea el audio con yt-dlp; no descarga tu biblioteca de Spotify.</span></div>`;
+  <div class="spotify-footnote">${icon('shield')}<span>Davusic solo guarda tokens y metadatos. Al reproducir, streamea el audio directamente; no descarga tu biblioteca de Spotify.</span></div>`;
 }
 
 function renderSpotifySettings() {
@@ -7718,28 +7734,37 @@ function switchImportTab(tab) {
 
 function importToolsInner() {
   if (!IS_TAURI) {
-    return `<span class="import-tools__item">${icon('shield')} El streaming en línea está en la app de escritorio.</span>`;
+    return `<span class="import-tools__item">${icon('shield')} El streaming en línea está en la app instalada.</span>`;
   }
   if (state.import.installing) {
     return `<span class="import-tools__item is-work"><span class="spinner"></span> Instalando yt-dlp… puede tardar un poco</span>`;
   }
   if (state.import.toolsLoading) {
-    return `<span class="import-tools__item"><span class="spinner"></span> Comprobando yt-dlp y ffmpeg…</span>`;
+    return `<span class="import-tools__item"><span class="spinner"></span> Comprobando herramientas de streaming…</span>`;
   }
   const tools = state.import.tools;
   if (!tools) {
-    return `<span class="import-tools__item">${icon('clock')} Herramientas sin comprobar.</span><span class="import-tools__spacer"></span><button class="btn btn--ghost" data-install-ytdlp>${icon('download')} Instalar yt-dlp</button>`;
+    return `<span class="import-tools__item is-ok">${icon('check')} Streaming integrado disponible</span>`;
   }
-  const yt = tools.ytdlp
-    ? `<span class="import-tools__item is-ok">${icon('check')} yt-dlp</span>`
-    : `<span class="import-tools__item is-bad">${icon('x')} yt-dlp no instalado</span>`;
-  const ff = tools.ffmpeg
-    ? `<span class="import-tools__item is-ok">${icon('check')} ffmpeg</span>`
-    : `<span class="import-tools__item is-bad">${icon('x')} ffmpeg no disponible</span>`;
-  const install = !tools.ytdlp && tools.can_install
-    ? `<button class="btn btn--ghost" data-install-ytdlp>${icon('download')} Instalar yt-dlp</button>`
+  if (tools.ytdlp) {
+    const yt = `<span class="import-tools__item is-ok">${icon('check')} yt-dlp</span>`;
+    const ff = tools.ffmpeg
+      ? `<span class="import-tools__item is-ok">${icon('check')} ffmpeg</span>`
+      : `<span class="import-tools__item is-bad">${icon('x')} ffmpeg no disponible</span>`;
+    return `${yt}${ff}<span class="import-tools__spacer"></span>`;
+  }
+  if (tools.streaming_ready) {
+    const mode = `<span class="import-tools__item is-ok">${icon('check')} Streaming integrado listo</span>`;
+    const opt = tools.can_install
+      ? `<span class="import-tools__spacer"></span><button class="btn btn--ghost" data-install-ytdlp>${icon('download')} Instalar yt-dlp (opcional)</button>`
+      : '';
+    return `${mode}${opt}`;
+  }
+  const yt = `<span class="import-tools__item is-bad">${icon('x')} yt-dlp no instalado</span>`;
+  const install = tools.can_install
+    ? `<span class="import-tools__spacer"></span><button class="btn btn--ghost" data-install-ytdlp>${icon('download')} Instalar yt-dlp</button>`
     : '';
-  return `${yt}${ff}<span class="import-tools__spacer"></span>${install}`;
+  return `${yt}${install}`;
 }
 
 function renderImportTools() {
@@ -7764,7 +7789,7 @@ async function refreshYtdlpTools(force = false) {
       state.import.tools = {
         ytdlp: false, ytdlp_path: '', ffmpeg: false, ffmpeg_path: '',
         download_dir: '', can_install: false,
-        message: `No se pudo comprobar yt-dlp: ${error?.message || error || ''}`,
+        message: `No se pudo comprobar el motor de streaming: ${error?.message || error || ''}`,
       };
     } finally {
       state.import.toolsLoading = false;
@@ -7959,7 +7984,7 @@ function renderImportSource() {
         <input class="import-input" id="importUrlInput" data-import-url-input type="url" placeholder="https://music.youtube.com/playlist?list=…" value="${esc(state.import.urlDraft || '')}" autocomplete="off" spellcheck="false" ${disabled ? 'disabled' : ''}>
         <button class="btn btn--primary" data-import-url ${disabled ? 'disabled' : ''}>${icon('youtube')} Importar</button>
       </div>
-      <div class="import-note">${icon('youtube')} No se descarga la biblioteca. Al reproducir, yt-dlp abre el audio en streaming. Puedes instalarlo desde aquí si hace falta.</div>
+      <div class="import-note">${icon('youtube')} ${MOBILE_PREVIEW ? 'No se descarga la biblioteca: al pulsar play Davusic prepara el audio directamente en caché sin yt-dlp.' : 'No se descarga la biblioteca. Al reproducir, Davusic abre el audio en streaming con yt-dlp o el motor integrado.'}</div>
       ${tools}
     </div>`;
   }
@@ -8248,13 +8273,13 @@ function renderImportMatches() {
   const matching = state.import.matching;
   const selected = selectedImportCount();
   const ready = items.filter((item) => matchForItem(item)?.best).length;
-  const blocked = IS_TAURI && state.import.tools && !state.import.tools.ytdlp;
+  const blocked = IS_TAURI && state.import.tools && !hasStreamingBackend();
   const error = state.import.error ? `<div class="import-warning">${icon('bell')}<span>${esc(state.import.error)}</span></div>` : '';
   return `<div class="import-pane">
     <div class="import-match-head"><strong>${matching ? 'Buscando coincidencias en YouTube' : 'Revisa y elige las coincidencias'}</strong><span>${items.length ? `${plural(ready, 'pista con propuesta', 'pistas con propuesta')} · ${plural(selected, 'seleccionada', 'seleccionadas')}` : 'Sin pistas'}</span></div>
     ${matching ? renderImportProgressBlock() : ''}
     ${error}
-    ${blocked ? `<div class="import-warning">${icon('youtube')}<span>yt-dlp no está instalado. Instálalo para adelantar coincidencias; o guarda las playlists y Davusic resolverá cada canción al reproducirla.</span></div>` : ''}
+    ${blocked ? `<div class="import-warning">${icon('youtube')}<span>El motor de streaming no está disponible ahora mismo; puedes guardar las playlists igualmente.</span></div>` : ''}
     ${items.length ? `<div class="import-match-list">${items.map((item, index) => renderImportMatchRow(item, index, matching)).join('')}</div>` : `<div class="import-empty">${icon('music')}No hay pistas seleccionadas.</div>`}
     <div class="import-actions">
       <button class="link-btn" data-import-select-all ${matching ? 'disabled' : ''}>Marcar las propuestas</button>
@@ -9033,12 +9058,12 @@ async function startImportMatching() {
   try {
     await refreshYtdlpTools(false);
     if (!state.import.matching || state.import.step !== 'matches') return;
-    if (!state.import.tools?.ytdlp) {
+    if (!hasStreamingBackend()) {
       state.import.matching = false;
       state.import.step = 'review';
-      state.import.error = 'yt-dlp no está instalado. Instálalo para adelantar coincidencias, o pulsa «Añadir a la biblioteca» y Davusic resolverá cada canción al reproducirla.';
+      state.import.error = 'No hay un motor de streaming disponible para adelantar coincidencias; puedes guardar las playlists igualmente.';
       renderImport();
-      toast('Puedes guardar las playlists ahora. yt-dlp solo hace falta para adelantar las coincidencias.', 'youtube', 5600);
+      toast('Puedes guardar las playlists ahora y resolverlas al pulsar play.', 'youtube', 5600);
       return;
     }
     const results = await inv('match_import_tracks', { tracks: remoteItems.map((item) => item.track) });
@@ -9210,10 +9235,10 @@ async function startImportDownload() {
     toast('No hay ninguna pista seleccionada para descargar.', 'bell');
     return;
   }
-  if (!state.import.tools?.ytdlp) {
-    state.import.error = 'yt-dlp no está instalado. Instálalo para descargar las pistas.';
+  if (!hasStreamingBackend()) {
+    state.import.error = 'El motor de streaming no está disponible en este momento.';
     renderImport();
-    toast('Instala yt-dlp para descargar las coincidencias.', 'youtube', 4600);
+    toast('El motor de streaming no está disponible ahora mismo.', 'youtube', 4600);
     return;
   }
   state.import.downloading = true;
@@ -10024,7 +10049,7 @@ async function boot() {
       toast('No se pudo cargar la vista previa. Abre la app de escritorio para importar tu música.', 'bell', 5200);
     }
     if (state.runtime?.mobile) {
-      toast('Davusic listo para móvil y tablet: reproduce la demo, carga música de tu dispositivo o importa listas Exportify.', 'shield', 5400);
+      toast('Davusic listo para móvil y tablet: busca y streamea canciones sin yt-dlp, carga música del dispositivo o importa listas.', 'shield', 5600);
     }
 
     if (IS_TAURI) {

@@ -8,7 +8,7 @@
 
 Davusic está hecho con **Tauri 2 + Rust** y un frontend estático sin bundler. No hay anuncios, telemetría ni servidor propio. La cuenta de Spotify es opcional y **solo se usa para leer metadatos**: Davusic no reproduce el catálogo de Spotify ni elude DRM.
 
-> Estado: **0.1.2**. Mejora la importación desde Spotify (Exportify asistido, carátulas, coincidencias más fiables), precarga la siguiente canción y acelera el escaneo de la biblioteca. Pensada para Niri/DMS en CachyOS, pero funciona en cualquier escritorio Linux moderno con Wayland o X11 y en Windows 10/11. Android se distribuye como vista previa: interfaz y demo, sin biblioteca local, streaming ni MPRIS. Incluye restablecimiento de fábrica y exportación compatible con Exportify.
+> Estado: **0.1.5**. Añade streaming nativo de YouTube y YouTube Music en Android (y como respaldo sin dependencias en escritorio) mediante cliente InnerTube y extractor MP4→M4A en Rust puro sin requerir `yt-dlp`, junto con ecualizador de 5 bandas, ReplayGain y crossfade en streaming móvil. Pensada para Niri/DMS en CachyOS, funciona en cualquier escritorio Linux moderno con Wayland o X11, Windows 10/11 y Android 8.0+ (arm64 firmado).
 
 ---
 
@@ -23,7 +23,7 @@ Davusic está hecho con **Tauri 2 + Rust** y un frontend estático sin bundler. 
 
 - **Biblioteca local**: escanea MP3, FLAC, OGG, Opus, M4A, WAV, AIFF, WavPack y otros formatos con `lofty`; lee etiquetas, carátulas, álbumes y artistas. El escaneo es incremental y en paralelo: al arrancar solo se releen los archivos que han cambiado.
 - **Reproducción nativa**: motor `rodio` + Symphonia, cola, aleatorio, repetición, búsqueda de posición, volumen, silencio y reproductor inmersivo.
-- **Streaming**: búsqueda en YouTube y en el catálogo de canciones de YouTube Music, y reproducción con `yt-dlp`. La coincidencia se elige comparando título, artista y duración, se recuerda para no repetir la búsqueda y la siguiente canción de la cola se precarga mientras suena la actual. El audio se guarda en caché y se poda automáticamente.
+- **Streaming**: búsqueda en YouTube y en el catálogo de canciones de YouTube Music, y reproducción mediante `yt-dlp` en escritorio (cuando está instalado) o mediante el cliente InnerTube integrado en Android y sistemas sin binarios CLI. La coincidencia se elige comparando título, artista y duración, se recuerda para no repetir la búsqueda y la siguiente canción de la cola se precarga mientras suena la actual. El audio se guarda en caché y se poda automáticamente.
 - **Búsqueda estilo Spotify**: biblioteca y YouTube en la misma barra; un resultado en línea se puede reproducir al instante.
 - **Para ti**: recomendaciones privadas construidas con reproducciones, canciones completadas, saltos, búsquedas, likes y playlists.
 - **Letras**: LRCLIB con letra sincronizada LRC o texto plano; se puede hacer clic en una línea para saltar a ese punto.
@@ -40,7 +40,7 @@ Davusic está hecho con **Tauri 2 + Rust** y un frontend estático sin bundler. 
 - **Temas y personalización**: Nocturno, Neón/Cyberpunk, Matrix, Ember y Claro; seis acentos; animaciones reducibles; fuentes del sistema o TTF/OTF/WOFF propios; perfil y portadas locales.
 - **Sesión**: guarda cola, pista y posición al cerrar, y las restaura en pausa al abrir.
 - **MPRIS en Linux**: controles multimedia, metadatos, carátula, volumen y búsqueda de posición. En Windows se usa el reproductor nativo sin MPRIS.
-- **Multiplataforma**: mismo código Tauri para Linux y Windows; Android se prepara como vista previa experimental.
+- **Multiplataforma**: mismo código Tauri para Linux, Windows y Android (arm64 release firmado).
 
 ## Requisitos
 
@@ -59,9 +59,7 @@ Davusic está hecho con **Tauri 2 + Rust** y un frontend estático sin bundler. 
 
 ### Android
 
-Vista previa para Android 8.0 (API 26) o superior. Incluye la interfaz y una
-biblioteca de demostración; todavía no importa música local, no ejecuta
-`yt-dlp` y no expone MPRIS. Consulta [BUILDING.md](BUILDING.md) para compilarla.
+APK **release firmada** para **arm64** (Android 8.0 / API 26 o superior). Incluye búsqueda en YouTube / YouTube Music, importación de playlists y streaming de audio directo sin `yt-dlp` (vía InnerTube + extractor MP4→M4A en Rust + motor `rodio`/AAudio con EQ y crossfade), además de selector local de audio del dispositivo. Consulta [BUILDING.md](BUILDING.md) para compilarla.
 
 ### Compilar en Arch/CachyOS
 
@@ -127,7 +125,7 @@ confirmación.
 
 ### Android
 
-Descarga `davusic-android.apk` desde Releases. Es una APK **release firmada** para **arm64** con optimización móvil/tablet, reproducción de música local del dispositivo mediante el selector del sistema, importación de listas (ZIP/CSV de Exportify, M3U, texto) y controles multimedia en pantalla bloqueada.
+Descarga `davusic-android.apk` desde Releases. Es una APK **release firmada** para **arm64** optimizada para móvil y tablet, con búsqueda y streaming nativo de YouTube / YouTube Music sin `yt-dlp`, reproducción local mediante selector del sistema, importación de listas (YouTube, Exportify, M3U, texto) y controles multimedia.
 
 ## Uso rápido
 
@@ -147,7 +145,7 @@ Abre el botón de importación o `Ctrl + I`:
 2. **Archivo / ZIP**: Exportify, Google Takeout o CSV/JSON/M3U/TXT.
 3. **Exportify**: abre la web oficial y vuelve con el CSV o ZIP descargado.
 4. **Spotify**: conecta tu cuenta con la API oficial, pega un enlace público o importa una lista concreta.
-5. **YouTube Music**: pega el enlace de una playlist; se lee con `yt-dlp`.
+5. **YouTube Music**: pega el enlace de una playlist o mix; se lee con `yt-dlp` o mediante el cliente integrado InnerTube.
 6. **Texto**: pega una lista con una canción por línea, por ejemplo `Artista - Título` o `Título · Artista`.
 
 Después elige las playlists y pulsa **Guardar referencias**. Las coincidencias de YouTube son opcionales: si no las buscas ahora, Davusic resuelve cada canción al reproducirla. No se descarga la biblioteca completa.
@@ -243,8 +241,8 @@ El repositorio oficial es [davito-03/davusic](https://github.com/davito-03/davus
 
 ```bash
 git push origin main
-git tag v0.1.2
-git push origin v0.1.2
+git tag v0.1.5
+git push origin v0.1.5
 ```
 
 La release incluye `.deb`, `.AppImage`, instaladores NSIS/MSI y `davusic-android.apk`. Las compilaciones de Windows y Android se realizan en GitHub Actions, no en local.
@@ -288,7 +286,7 @@ src/
   paths.rs           Rutas de datos, caché, herramientas y restablecimiento
   playlist_import.rs Parser de ZIP/CSV/JSON/M3U y exportador compatible con Exportify
   spotify.rs         OAuth PKCE, playlists y Me gusta
-  youtube.rs         yt-dlp, búsqueda, streaming y caché
+  youtube.rs         yt-dlp (escritorio), cliente InnerTube, extractor MP4→M4A y caché
   lyrics.rs          LRCLIB
   mpris.rs           Integración MPRIS (Linux)
   mpris_stub.rs      Integración MPRIS no-op para otras plataformas
@@ -315,15 +313,15 @@ gen/android/         Proyecto Android generado y versionado
 
 ## Límites conocidos
 
-- El streaming depende de YouTube y de `yt-dlp`; si YouTube cambia o bloquea una petición, hay que actualizar la herramienta.
+- El streaming depende de YouTube; cuando se usa `yt-dlp` en escritorio puede requerir actualizarlo si cambian sus extractores, y el respaldo InnerTube usa clientes públicos estándar sin requerir sesión ni binarios externos.
 - No hay reproducción oficial del catálogo de Spotify ni descarga de audio de Spotify.
 - Las playlists de otros usuarios y las listas editoriales pueden estar restringidas por la API de Spotify.
 - La importación de Spotify no se ha podido probar de extremo a extremo sin un Client ID y una cuenta autorizada.
 - Exportify es un servicio externo: su disponibilidad y su flujo de inicio de sesión dependen de su proyecto, no de Davusic.
 - El restablecimiento de fábrica no borra archivos de música personales, descargas de `~/Music/Davusic/` ni `yt-dlp`; es deliberado para evitar pérdidas irreversibles.
 - La interfaz se prueba manualmente; no hay suite de tests de UI.
-- Android está en vista previa: no importa música local, no ejecuta `yt-dlp` y no tiene MPRIS. La demo sí se puede reproducir.
-- Los instaladores de Windows y la APK de vista previa no están firmados con certificados de distribución.
+- En Android la versión no expone MPRIS ni escaneo automático de carpetas del sistema (los archivos locales se añaden desde el selector SAF y las listas/streams mediante streaming integrado).
+- Los instaladores de Windows no están firmados con un certificado comercial (`davusic-android.apk` sí está firmado con keystore de distribución).
 
 ## Auditoría
 

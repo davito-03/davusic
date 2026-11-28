@@ -1176,7 +1176,7 @@ fn get_platform_info() -> PlatformInfo {
     PlatformInfo {
         os: platform::os_name(),
         mobile: platform::IS_ANDROID,
-        streaming: !platform::IS_ANDROID,
+        streaming: true,
         native_dialogs: !platform::IS_ANDROID,
         mpris: platform::IS_LINUX,
     }

@@ -554,5 +554,9 @@ pub struct YoutubeToolsStatus {
     pub ffmpeg_path: String,
     pub download_dir: String,
     pub can_install: bool,
+    #[serde(default)]
+    pub streaming_ready: bool,
+    #[serde(default)]
+    pub backend: String,
     pub message: String,
 }

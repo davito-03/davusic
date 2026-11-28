@@ -119,10 +119,11 @@ La CI publica **`davusic-android.apk`** compilado en modo `release` con R8, reco
 
 ### Particularidades en Android
 
-- No se ejecuta `yt-dlp`: no hay descarga/streaming externo mediante binarios CLI.
-- La música local del dispositivo se selecciona con el selector nativo del sistema (SAF / `<input type="file">`), y la reproducción usa el códec hardware del sistema con soporte de `MediaSession`.
+- No se ejecuta `yt-dlp`: Davusic integra un cliente **InnerTube** + extractor MP4→M4A en Rust puro para buscar en YouTube / YouTube Music, importar playlists públicas y reproducir audio AAC/M4A nativo sin binarios CLI externos.
+- El motor nativo `rodio` (AAudio) aplica ecualizador de 5 bandas, ReplayGain y transiciones gapless/crossfade también en pistas en streaming; la música local del dispositivo seleccionada mediante SAF / `<input type="file">` se reproduce con `<audio>` del sistema.
+- Las salidas de audio de escritorio, los diálogos nativos de carpetas y MPRIS no aplican en Android.
 
-La versión de escritorio (Linux y Windows) conserva toda la funcionalidad.
+La versión de escritorio (Linux y Windows) conserva toda la funcionalidad (incluyendo `yt-dlp` opcional y conversión MP3 con `ffmpeg`).
 
 ## CI y releases
 
@@ -131,10 +132,9 @@ La versión de escritorio (Linux y Windows) conserva toda la funcionalidad.
   artefactos y publica la release al empujar un tag `v*`.
 
 ```bash
-git tag v0.1.2
-git push origin v0.1.2
+git tag v0.1.5
+git push origin v0.1.5
 ```
 
-La release incluye `.deb`, `.AppImage`, `.exe` (NSIS), `.msi` y la APK de
-vista previa. Los binarios de Windows y Android se generan en GitHub Actions;
+La release incluye `.deb`, `.AppImage`, `.exe` (NSIS), `.msi` y `davusic-android.apk` firmada. Los binarios de Windows y Android se generan en GitHub Actions;
 no se compilan de forma cruzada desde Linux.
