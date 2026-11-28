@@ -97,6 +97,9 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Caché de Gradle
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Preparar Android SDK
         run: |
           if [ -z "${ANDROID_HOME:-}" ]; then
@@ -134,7 +137,17 @@ jobs:
             | tar -xz -C "$HOME/.cargo/bin"
 
       - name: Compilar APK de vista previa
-        run: cargo tauri android build --debug --apk --ci --target aarch64
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.workers.max=2"
+        run: |
+          for attempt in 1 2 3; do
+            if cargo tauri android build --debug --apk --ci --target aarch64; then
+              exit 0
+            fi
+            echo "Reintento de Gradle tras error transitorio ($attempt/3)..."
+            sleep 20
+          done
+          exit 1
 
       - name: Preparar APK para la release
         run: |

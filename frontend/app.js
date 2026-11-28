@@ -4581,7 +4581,7 @@ function renderSettings() {
       <div class="settings-about__brand">
         <img src="assets/logo.png" alt="">
         <strong>Davusic</strong>
-        <span>v0.1.2</span>
+        <span>v0.1.3</span>
       </div>
       <p>Reproductor local-first pensado para tu escritorio, sin nube propia y sin ruido.</p>
       <div class="privacy-line">${icon('check')}<span>Hecho con Rust, Tauri y cariño por la música</span></div>
