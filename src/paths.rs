@@ -26,6 +26,7 @@ pub struct Paths {
     pub session_file: PathBuf,
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn migrate_legacy_config(target: &Path) {
     let old = dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -52,6 +53,8 @@ fn migrate_legacy_config(target: &Path) {
 }
 
 impl Paths {
+    /// Rutas de escritorio (XDG en Linux, AppData en Windows, Library en macOS).
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     pub fn new() -> Self {
         let config_dir = dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
@@ -66,6 +69,62 @@ impl Paths {
             .unwrap_or_else(|| PathBuf::from("."))
             .join("io.github.davo.davusic");
         migrate_legacy_config(&config_dir);
+        Self::from_roots(config_dir, cache_dir, data_dir, webview_data_dir)
+    }
+
+    /// Rutas para la app en ejecución.
+    ///
+    /// En Android no existe `$HOME`, así que `dirs` no encuentra ninguna carpeta y
+    /// Davusic acababa escribiendo en `/davusic` o `/data/local/tmp`, que una app no
+    /// puede usar: no se guardaba la configuración ni la caché de streaming. En móvil
+    /// se usan las carpetas privadas de la app que resuelve Tauri.
+    pub fn for_app<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Self {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            use tauri::Manager;
+            let resolver = app.path();
+            if let (Ok(config), Ok(cache), Ok(data)) = (
+                resolver.app_config_dir(),
+                resolver.app_cache_dir(),
+                resolver.app_local_data_dir(),
+            ) {
+                // Subcarpetas propias: el restablecimiento de fábrica borra
+                // `config_dir` y `cache_dir` enteros y no debe tocar los datos del
+                // WebView que Android guarda junto a ellos.
+                let data_dir = data.join("davusic");
+                return Self::from_roots(
+                    config.join("davusic"),
+                    cache.join("davusic"),
+                    data_dir.clone(),
+                    data_dir,
+                );
+            }
+            #[cfg(target_os = "android")]
+            {
+                // Respaldo: carpeta privada estándar de la app para el usuario principal.
+                let root = PathBuf::from("/data/data").join(&app.config().identifier);
+                let data_dir = root.join("davusic");
+                return Self::from_roots(
+                    data_dir.clone(),
+                    root.join("cache").join("davusic"),
+                    data_dir.clone(),
+                    data_dir,
+                );
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = app;
+            Self::new()
+        }
+    }
+
+    fn from_roots(
+        config_dir: PathBuf,
+        cache_dir: PathBuf,
+        data_dir: PathBuf,
+        webview_data_dir: PathBuf,
+    ) -> Self {
         let paths = Self {
             config_file: config_dir.join("config.json"),
             library_cache: config_dir.join("library-cache.json"),
@@ -131,11 +190,37 @@ impl Paths {
     }
 
     pub fn cover_url(&self, file: &str) -> String {
-        format!("cover://localhost/{file}")
+        format!("{}/{file}", crate::platform::custom_protocol_origin("cover"))
     }
 
     pub fn wallpaper_url(&self, file: &str) -> String {
-        format!("wallpaper://localhost/{file}")
+        format!(
+            "{}/{file}",
+            crate::platform::custom_protocol_origin("wallpaper")
+        )
+    }
+
+    /// Ruta en disco de una carátula a partir de su URL `cover`, en cualquiera de
+    /// las dos formas (`cover://localhost/x` o `http://cover.localhost/x`).
+    pub fn cover_file_from_url(&self, url: &str) -> Option<PathBuf> {
+        let name = url
+            .strip_prefix("cover://localhost/")
+            .or_else(|| url.strip_prefix("http://cover.localhost/"))
+            .or_else(|| url.strip_prefix("https://cover.localhost/"))?;
+        let name = name.split(['?', '#']).next().unwrap_or(name);
+        self.is_cover_file(name)
+    }
+
+    /// Carpeta por defecto para las descargas de pistas importadas.
+    pub fn default_music_dir(&self) -> PathBuf {
+        if crate::platform::IS_MOBILE {
+            // Carpeta privada de la app: no requiere permisos de almacenamiento.
+            return self.data_dir.join("Music");
+        }
+        dirs::audio_dir()
+            .or_else(|| dirs::home_dir().map(|home| home.join("Music")))
+            .unwrap_or_else(|| self.data_dir.clone())
+            .join("Davusic")
     }
 
     pub fn is_cover_file(&self, name: &str) -> Option<PathBuf> {

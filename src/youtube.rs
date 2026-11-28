@@ -17,17 +17,14 @@ use crate::models::{
 };
 use crate::paths::{self, Paths};
 
-pub fn download_dir(config: &crate::models::Config) -> PathBuf {
+pub fn download_dir(config: &crate::models::Config, paths: &Paths) -> PathBuf {
     if let Some(raw) = config.download_dir.as_ref() {
         let path = PathBuf::from(raw);
         if !path.as_os_str().is_empty() {
             return path;
         }
     }
-    dirs::audio_dir()
-        .or_else(|| dirs::home_dir().map(|home| home.join("Music")))
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Davusic")
+    paths.default_music_dir()
 }
 
 fn executable_name(name: &str) -> String {
@@ -39,7 +36,8 @@ fn executable_name(name: &str) -> String {
 }
 
 pub fn find_tool(paths: &Paths, name: &str) -> Option<PathBuf> {
-    if cfg!(target_os = "android") {
+    // Android e iOS no permiten ejecutar binarios externos.
+    if crate::platform::IS_MOBILE {
         return None;
     }
     let env_name = format!("DAVUSIC_{}", name.to_uppercase().replace('-', "_"));
@@ -87,12 +85,12 @@ fn which_executable(name: &str) -> Option<PathBuf> {
 pub fn status(paths: &Paths, config: &crate::models::Config) -> YoutubeToolsStatus {
     let ytdlp = find_tool(paths, "yt-dlp");
     let ffmpeg = find_tool(paths, "ffmpeg");
-    let can_install = !cfg!(target_os = "android")
+    let can_install = !crate::platform::IS_MOBILE
         && (which_executable("curl").is_some() || which_executable("wget").is_some());
-    let (backend, message) = if cfg!(target_os = "android") {
+    let (backend, message) = if crate::platform::IS_MOBILE {
         (
             "innertube",
-            "Streaming integrado listo para buscar y reproducir música directamente en Android.",
+            "Streaming integrado listo para buscar y reproducir música directamente en el móvil.",
         )
     } else if ytdlp.is_none() {
         (
@@ -119,7 +117,7 @@ pub fn status(paths: &Paths, config: &crate::models::Config) -> YoutubeToolsStat
         ffmpeg_path: ffmpeg
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default(),
-        download_dir: download_dir(config).to_string_lossy().to_string(),
+        download_dir: download_dir(config, paths).to_string_lossy().to_string(),
         can_install,
         streaming_ready: true,
         backend: backend.to_string(),
@@ -128,9 +126,9 @@ pub fn status(paths: &Paths, config: &crate::models::Config) -> YoutubeToolsStat
 }
 
 pub fn install_ytdlp(paths: &Paths) -> Result<String, String> {
-    if cfg!(target_os = "android") {
+    if crate::platform::IS_MOBILE {
         return Err(
-            "En Android no se pueden ejecutar binarios externos como yt-dlp. Esta versión funciona sin streaming."
+            "En el móvil no se pueden ejecutar binarios externos como yt-dlp. No hace falta: el streaming integrado ya está activo."
                 .into(),
         );
     }
@@ -789,9 +787,11 @@ fn normalize(value: &str) -> String {
         .join(" ")
 }
 
-pub fn fetch_flat_playlist(url: &str) -> Result<(String, Vec<ImportedTrack>), String> {
-    let paths = Paths::new();
-    if let Some(bin) = find_tool(&paths, "yt-dlp") {
+pub fn fetch_flat_playlist(
+    paths: &Paths,
+    url: &str,
+) -> Result<(String, Vec<ImportedTrack>), String> {
+    if let Some(bin) = find_tool(paths, "yt-dlp") {
         if let Ok(parsed) = fetch_flat_playlist_with_bin(&bin, url) {
             return Ok(parsed);
         }
@@ -1405,8 +1405,7 @@ fn find_cached(paths: &Paths, id: &str) -> Option<PathBuf> {
         if !path.is_file() {
             continue;
         }
-        let stem = path.file_stem()?.to_str()?;
-        if stem != id {
+        if path.file_stem().and_then(|stem| stem.to_str()) != Some(id) {
             continue;
         }
         let ext = path
@@ -1420,7 +1419,7 @@ fn find_cached(paths: &Paths, id: &str) -> Option<PathBuf> {
         ) {
             continue;
         }
-        if fs::metadata(&path).ok()?.len() > 1024 {
+        if fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0) > 1024 {
             return Some(path);
         }
     }

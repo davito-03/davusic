@@ -119,22 +119,61 @@ La CI publica **`davusic-android.apk`** compilado en modo `release` con R8, reco
 
 ### Particularidades en Android
 
+- TLS: `reqwest` 0.13 usa `rustls-platform-verifier`, que en Android exige una
+  inicialización JNI y un componente Kotlin propios; sin ellos la primera conexión
+  HTTPS aborta la app. Davusic usa en Android las raíces de Mozilla incluidas en el
+  binario (`webpki-root-certs`). La prueba `net::tests::android_tls_config_reaches_youtube`
+  reproduce esa configuración en escritorio (`cargo test -- --ignored`).
+- Rutas: en Android no hay `$HOME`, así que configuración, caché y descargas se
+  guardan en las carpetas privadas de la app que resuelve Tauri (`Paths::for_app`).
 - No se ejecuta `yt-dlp`: Davusic integra un cliente **InnerTube** + extractor MP4→M4A en Rust puro para buscar en YouTube / YouTube Music, importar playlists públicas y reproducir audio AAC/M4A nativo sin binarios CLI externos.
 - El motor nativo `rodio` (AAudio) aplica ecualizador de 5 bandas, ReplayGain y transiciones gapless/crossfade también en pistas en streaming; la música local del dispositivo seleccionada mediante SAF / `<input type="file">` se reproduce con `<audio>` del sistema.
 - Las salidas de audio de escritorio, los diálogos nativos de carpetas y MPRIS no aplican en Android.
+- Los enlaces externos (Exportify, inicio de sesión de Spotify) se abren en el navegador del sistema con `tauri-plugin-opener`.
 
 La versión de escritorio (Linux y Windows) conserva toda la funcionalidad (incluyendo `yt-dlp` opcional y conversión MP3 con `ffmpeg`).
+
+## iOS (iPhone / iPad)
+
+La compilación para iOS requiere macOS con Xcode, así que se hace en GitHub
+Actions (`macos-15`). El proyecto Xcode (`gen/apple`) no se versiona: se genera en
+cada compilación con `tauri ios init`.
+
+Requisitos (macOS):
+
+- Xcode 16 o superior y [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`).
+- Rust target `aarch64-apple-ios` y Tauri CLI 2.
+
+```bash
+rustup target add aarch64-apple-ios
+cargo tauri ios init --ci
+cargo tauri icon assets/icon.svg -o /tmp/davusic-icons --ios-color '#08090f'
+cp /tmp/davusic-icons/ios/*.png gen/apple/Assets.xcassets/AppIcon.appiconset/
+cargo tauri ios build --ci --no-sign --target aarch64
+```
+
+La IPA queda en `gen/apple/build/arm64/` **sin firmar**; la CI la publica como
+`davusic-ios-unsigned.ipa`. Se firma al instalar con KravaSigner, Sideloadly,
+AltStore o similar.
+
+Particularidades:
+
+- `Info.ios.plist` añade `UIBackgroundModes: audio` y el motor de audio activa la
+  categoría `AVAudioSessionCategoryPlayback`, para que la música siga sonando con
+  la pantalla bloqueada y con el interruptor de silencio activado.
+- Igual que en Android: sin `yt-dlp`, sin diálogos nativos de carpetas y con
+  streaming integrado InnerTube.
 
 ## CI y releases
 
 - `.github/workflows/ci.yml`: tests de Rust, sintaxis del frontend y build Linux.
-- `.github/workflows/build.yml`: compila Linux, Windows y Android, sube
+- `.github/workflows/build.yml`: compila Linux, Windows, Android e iOS, sube
   artefactos y publica la release al empujar un tag `v*`.
 
 ```bash
-git tag v0.1.5
-git push origin v0.1.5
+git tag v0.1.6
+git push origin v0.1.6
 ```
 
-La release incluye `.deb`, `.AppImage`, `.exe` (NSIS), `.msi` y `davusic-android.apk` firmada. Los binarios de Windows y Android se generan en GitHub Actions;
+La release incluye `.deb`, `.AppImage`, `.exe` (NSIS), `.msi`, `davusic-android.apk` firmada y `davusic-ios-unsigned.ipa`. Los binarios de Windows, Android e iOS se generan en GitHub Actions;
 no se compilan de forma cruzada desde Linux.

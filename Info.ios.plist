@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Tauri fusiona este archivo con el Info.plist generado al compilar para iOS. -->
+<plist version="1.0">
+<dict>
+	<!-- Seguir sonando con la pantalla bloqueada o con otra app en primer plano. -->
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
+	<!-- Solo HTTPS estándar (TLS del sistema): sin cifrado propio que declarar. -->
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
+</dict>
+</plist>

@@ -639,6 +639,23 @@ impl EngineRig {
     }
 }
 
+/// En iOS la sesión por defecto («solo ambient») enmudece con el interruptor de
+/// silencio y se detiene al bloquear la pantalla. Un reproductor de música necesita
+/// la categoría «playback» (junto con `UIBackgroundModes: audio` en Info.ios.plist).
+#[cfg(target_os = "ios")]
+fn configure_ios_audio_session() {
+    use objc2_avf_audio::{AVAudioSession, AVAudioSessionCategoryPlayback};
+    // SAFETY: API documentada de AVFoundation; la sesión es un singleton del sistema
+    // y se configura una sola vez antes de abrir la salida de audio.
+    unsafe {
+        let session = AVAudioSession::sharedInstance();
+        if let Some(category) = AVAudioSessionCategoryPlayback {
+            let _ = session.setCategory_error(category);
+        }
+        let _ = session.setActive_error(true);
+    }
+}
+
 fn audio_loop(
     app: AppHandle,
     paths: Paths,
@@ -646,6 +663,8 @@ fn audio_loop(
     dsp: Arc<DspShared>,
     initial: AudioSettings,
 ) {
+    #[cfg(target_os = "ios")]
+    configure_ios_audio_session();
     let mut requested_device = initial.audio_device.clone();
     let mut rig =
         match EngineRig::build(requested_device.as_deref()).or_else(|_| EngineRig::build(None)) {
@@ -666,7 +685,14 @@ fn audio_loop(
     let mut last_playing = false;
 
     loop {
+        // Pista terminada y sin nada encolado: no hay transiciones que vigilar.
+        let finished = current.is_some()
+            && !last_playing
+            && queued.is_none()
+            && crossfade.is_none()
+            && rig.active().empty();
         let idle_or_paused = current.is_none()
+            || finished
             || (rig.active().is_paused() && !rig.active().empty() && crossfade.is_none());
         let timeout_ms = if crossfade.is_some() {
             35

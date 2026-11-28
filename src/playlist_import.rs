@@ -1810,8 +1810,8 @@ fn find_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
 }
 
 /// Importa una playlist de YouTube / YouTube Music sin descargar nada todavía.
-pub fn youtube_from_url(url: &str) -> Result<ImportBundle, String> {
-    let (name, tracks) = crate::youtube::fetch_flat_playlist(url)?;
+pub fn youtube_from_url(paths: &crate::paths::Paths, url: &str) -> Result<ImportBundle, String> {
+    let (name, tracks) = crate::youtube::fetch_flat_playlist(paths, url)?;
     let bundle = ImportBundle {
         playlists: vec![ImportedPlaylist {
             id: String::new(),

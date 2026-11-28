@@ -4,11 +4,11 @@
   <img src="docs/screenshots/preview.png" alt="Davusic - Reproductor Nativo Local-First" width="100%" style="border-radius: 8px;">
 </p>
 
-**Tu música, en tu equipo.** Reproductor nativo, local-first y en español para Linux y Windows, con una versión Android en vista previa. Combina tu biblioteca local, búsqueda y streaming de YouTube mediante `yt-dlp`, letras de LRCLIB e importación de playlists de Spotify, YouTube Music y **Exportify**.
+**Tu música, en tu equipo.** Reproductor nativo, local-first y en español para Linux y Windows, con versiones móviles para Android e iOS. Combina tu biblioteca local, búsqueda y streaming de YouTube mediante `yt-dlp`, letras de LRCLIB e importación de playlists de Spotify, YouTube Music y **Exportify**.
 
 Davusic está hecho con **Tauri 2 + Rust** y un frontend estático sin bundler. No hay anuncios, telemetría ni servidor propio. La cuenta de Spotify es opcional y **solo se usa para leer metadatos**: Davusic no reproduce el catálogo de Spotify ni elude DRM.
 
-> Estado: **0.1.5**. Añade streaming nativo de YouTube y YouTube Music en Android (y como respaldo sin dependencias en escritorio) mediante cliente InnerTube y extractor MP4→M4A en Rust puro sin requerir `yt-dlp`, junto con ecualizador de 5 bandas, ReplayGain y crossfade en streaming móvil. Pensada para Niri/DMS en CachyOS, funciona en cualquier escritorio Linux moderno con Wayland o X11, Windows 10/11 y Android 8.0+ (arm64 firmado).
+> Estado: **0.1.6**. Corrige el cierre de la app en Android al buscar (TLS), guarda la configuración y la caché de streaming en las carpetas privadas de la app en móvil, arregla las carátulas locales en Windows y estrena la **versión para iPhone/iPad** (`.ipa` sin firmar, lista para KravaSigner, Sideloadly o AltStore). Pensada para Niri/DMS en CachyOS, funciona en cualquier escritorio Linux moderno con Wayland o X11, Windows 10/11, Android 8.0+ (arm64 firmado) e iOS 14+.
 
 ---
 
@@ -40,7 +40,7 @@ Davusic está hecho con **Tauri 2 + Rust** y un frontend estático sin bundler. 
 - **Temas y personalización**: Nocturno, Neón/Cyberpunk, Matrix, Ember y Claro; seis acentos; animaciones reducibles; fuentes del sistema o TTF/OTF/WOFF propios; perfil y portadas locales.
 - **Sesión**: guarda cola, pista y posición al cerrar, y las restaura en pausa al abrir.
 - **MPRIS en Linux**: controles multimedia, metadatos, carátula, volumen y búsqueda de posición. En Windows se usa el reproductor nativo sin MPRIS.
-- **Multiplataforma**: mismo código Tauri para Linux, Windows y Android (arm64 release firmado).
+- **Multiplataforma**: mismo código Tauri para Linux, Windows, Android (arm64 release firmado) e iOS (IPA sin firmar para firmar al instalar).
 
 ## Requisitos
 
@@ -126,6 +126,14 @@ confirmación.
 ### Android
 
 Descarga `davusic-android.apk` desde Releases. Es una APK **release firmada** para **arm64** optimizada para móvil y tablet, con búsqueda y streaming nativo de YouTube / YouTube Music sin `yt-dlp`, reproducción local mediante selector del sistema, importación de listas (YouTube, Exportify, M3U, texto) y controles multimedia.
+
+### iPhone / iPad (iOS)
+
+Descarga `davusic-ios-unsigned.ipa` desde Releases. La IPA **no está firmada**: fírmala e instálala con **KravaSigner** (o Sideloadly, AltStore, ESign…) usando tu certificado. Requiere iOS 14 o superior y arm64. Incluye la misma búsqueda y streaming integrado que Android, importación de listas y audio en segundo plano.
+
+1. Abre KravaSigner e importa `davusic-ios-unsigned.ipa`.
+2. Firma con tu certificado/perfil e instala.
+3. Si iOS lo pide, confía en el perfil en *Ajustes → General → VPN y gestión de dispositivos*.
 
 ## Uso rápido
 
@@ -237,15 +245,15 @@ El repositorio oficial es [davito-03/davusic](https://github.com/davito-03/davus
 `main` contiene el código y los workflows:
 
 - `.github/workflows/ci.yml` ejecuta tests, sintaxis del frontend y build Linux.
-- `.github/workflows/build.yml` compila Linux, Windows y Android y publica una release con todos los artefactos al empujar un tag `v*`.
+- `.github/workflows/build.yml` compila Linux, Windows, Android e iOS y publica una release con todos los artefactos al empujar un tag `v*`.
 
 ```bash
 git push origin main
-git tag v0.1.5
-git push origin v0.1.5
+git tag v0.1.6
+git push origin v0.1.6
 ```
 
-La release incluye `.deb`, `.AppImage`, instaladores NSIS/MSI y `davusic-android.apk`. Las compilaciones de Windows y Android se realizan en GitHub Actions, no en local.
+La release incluye `.deb`, `.AppImage`, instaladores NSIS/MSI, `davusic-android.apk` y `davusic-ios-unsigned.ipa`. Las compilaciones de Windows, Android e iOS se realizan en GitHub Actions, no en local.
 
 ## Atajos
 
@@ -290,9 +298,9 @@ src/
   lyrics.rs          LRCLIB
   mpris.rs           Integración MPRIS (Linux)
   mpris_stub.rs      Integración MPRIS no-op para otras plataformas
-  dialogs.rs         Diálogos nativos de archivos (stub en Android)
-  platform.rs        Abrir enlaces, revelar carpetas y detección de SO
-  net.rs             Cliente HTTP con rustls/ring
+  dialogs.rs         Diálogos nativos de archivos (stub en Android e iOS)
+  platform.rs        Abrir enlaces (plugin nativo en móvil), revelar carpetas y detección de SO
+  net.rs             Cliente HTTP con rustls/ring (raíces de Mozilla incluidas en Android)
 frontend/
   index.html         Shell de la interfaz
   app.js             Estado, vistas, recomendaciones, importador y exportador
@@ -306,9 +314,10 @@ scripts/
   make-art.py        Portadas de demostración
   make-audio.py      Audio de demostración
 gen/android/         Proyecto Android generado y versionado
+Info.ios.plist       Claves extra de iOS (audio en segundo plano); gen/apple se genera en la CI
 .github/
   workflows/ci.yml   Tests, sintaxis JS y build Linux
-  workflows/build.yml Compilaciones Linux/Windows/Android y release
+  workflows/build.yml Compilaciones Linux/Windows/Android/iOS y release
 ```
 
 ## Límites conocidos
@@ -320,7 +329,9 @@ gen/android/         Proyecto Android generado y versionado
 - Exportify es un servicio externo: su disponibilidad y su flujo de inicio de sesión dependen de su proyecto, no de Davusic.
 - El restablecimiento de fábrica no borra archivos de música personales, descargas de `~/Music/Davusic/` ni `yt-dlp`; es deliberado para evitar pérdidas irreversibles.
 - La interfaz se prueba manualmente; no hay suite de tests de UI.
-- En Android la versión no expone MPRIS ni escaneo automático de carpetas del sistema (los archivos locales se añaden desde el selector SAF y las listas/streams mediante streaming integrado).
+- En Android e iOS no hay MPRIS ni escaneo automático de carpetas del sistema (los archivos locales se añaden desde el selector del sistema y las listas/streams mediante streaming integrado).
+- En Android la música sigue sonando con la app en segundo plano, pero el sistema puede pausarla o cerrarla si necesita memoria: aún no hay servicio en primer plano ni notificación multimedia.
+- La IPA de iOS se publica sin firmar; hay que firmarla al instalar. El inicio de sesión de Spotify en iOS puede fallar si el sistema suspende la app mientras está abierto el navegador.
 - Los instaladores de Windows no están firmados con un certificado comercial (`davusic-android.apk` sí está firmado con keystore de distribución).
 
 ## Auditoría

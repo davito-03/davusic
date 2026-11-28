@@ -389,8 +389,25 @@ function rgbTriplet(value, fallback = '255, 160, 148') {
   return `${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}`;
 }
 
+// WebView2 (Windows) y Android no admiten esquemas propios: Tauri sirve
+// `cover`/`wallpaper` en `http://<esquema>.localhost`. Las cachés antiguas
+// guardaban siempre `cover://localhost/...`, así que se traducen al vuelo.
+function usesHttpCustomProtocols() {
+  const os = state?.runtime?.os || '';
+  if (os) return os === 'windows' || os === 'android';
+  return /Windows|Android/i.test(navigator.userAgent);
+}
+
+function localAssetUrl(value) {
+  const url = String(value || '');
+  if (!IS_TAURI || !url) return url;
+  const match = /^(cover|wallpaper):\/\/localhost\//.exec(url);
+  if (match && usesHttpCustomProtocols()) return `http://${match[1]}.localhost/${url.slice(match[0].length)}`;
+  return url;
+}
+
 function cssUrl(value) {
-  const url = String(value || '').replace(/["\\\n\r]/g, (ch) => encodeURIComponent(ch));
+  const url = localAssetUrl(value).replace(/["\\\n\r]/g, (ch) => encodeURIComponent(ch));
   return `url("${url}")`;
 }
 
@@ -456,8 +473,8 @@ function likedCover() {
 
 function coverSrc(item, fallbackLabel, small = false) {
   if (item && item.cover) {
-    const url = String(item.cover);
-    if (small && url.startsWith('cover://localhost/') && !url.includes('?')) {
+    const url = localAssetUrl(item.cover);
+    if (small && /^(cover:\/\/localhost|http:\/\/cover\.localhost)\//.test(url) && !url.includes('?')) {
       return `${url}?s=sm`;
     }
     return url;
@@ -6719,7 +6736,7 @@ function renderWallpaperSettings() {
     const palette = theme.palette || {};
     return `<button class="wp-card ${theme.id === activeId ? 'is-active' : ''}" data-wallpaper-theme="${esc(theme.id)}" title="${esc(theme.name)}">
       <span class="wp-card__art">
-        <img src="${esc(theme.wallpaper || palette.wallpaper || '')}" alt="" loading="lazy">
+        <img src="${esc(localAssetUrl(theme.wallpaper || palette.wallpaper || ''))}" alt="" loading="lazy">
         <span class="wp-card__check">${icon('check')}</span>
       </span>
       <span class="wp-card__copy">
@@ -7561,7 +7578,9 @@ async function copySpotifyRedirect() {
 async function openExternalUrl(url) {
   const target = String(url || '').trim();
   if (!target) return;
-  if (IS_TAURI && !MOBILE_PREVIEW) {
+  if (IS_TAURI) {
+    // En Android e iOS el backend abre el navegador del sistema con el plugin nativo;
+    // `window.open` no hace nada dentro del WebView de la app.
     try {
       await inv('open_external', { url: target });
     } catch (error) {

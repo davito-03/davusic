@@ -376,10 +376,9 @@ async fn play_track(
     }
 
     let duration = state.audio.play(request.clone())?;
-    let art_url = request
-        .cover
-        .strip_prefix("cover://localhost/")
-        .and_then(|name| state.paths.is_cover_file(name))
+    let art_url = state
+        .paths
+        .cover_file_from_url(&request.cover)
         .map(|path| format!("file://{}", path.display()))
         .or_else(|| {
             if request.cover.starts_with("https://") || request.cover.starts_with("http://") {
@@ -811,10 +810,15 @@ async fn parse_playlist_bytes(
     .map_err(|error| format!("La importación se interrumpió: {error}"))?
 }
 
-fn default_downloads_dir() -> PathBuf {
+fn default_downloads_dir(paths: &Paths) -> PathBuf {
+    if platform::IS_MOBILE {
+        // En móvil los CSV/ZIP se eligen con el selector del sistema; aquí solo
+        // queda el buzón interno de importación.
+        return paths.exportify_inbox();
+    }
     dirs::download_dir()
         .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
-        .unwrap_or_default()
+        .unwrap_or_else(|| paths.exportify_inbox())
 }
 
 /// Lista los CSV/ZIP de Exportify que haya en la carpeta de descargas o en la elegida.
@@ -824,7 +828,8 @@ async fn exportify_downloads(
     folder: Option<String>,
 ) -> Result<models::ExportifyDownloads, String> {
     let configured = state.config.lock().exportify_dir.clone();
-    let inbox = state.paths.exportify_inbox();
+    let paths = state.paths.clone();
+    let inbox = paths.exportify_inbox();
     tauri::async_runtime::spawn_blocking(move || {
         let override_dir = folder
             .map(|f| f.trim().to_string())
@@ -836,10 +841,10 @@ async fn exportify_downloads(
                 if candidate.is_dir() {
                     (candidate, true)
                 } else {
-                    (default_downloads_dir(), false)
+                    (default_downloads_dir(&paths), false)
                 }
             }
-            None => (default_downloads_dir(), false),
+            None => (default_downloads_dir(&paths), false),
         };
         playlist_import::find_exportify_downloads_with_inbox(&target, Some(&inbox), is_custom)
     })
@@ -876,9 +881,10 @@ async fn reset_exportify_folder(
     config.exportify_dir = None;
     write_config(&state.paths, &config);
     *state.config.lock() = config;
-    let inbox = state.paths.exportify_inbox();
+    let paths = state.paths.clone();
+    let inbox = paths.exportify_inbox();
     tauri::async_runtime::spawn_blocking(move || {
-        let folder = default_downloads_dir();
+        let folder = default_downloads_dir(&paths);
         playlist_import::find_exportify_downloads_with_inbox(&folder, Some(&inbox), false)
     })
     .await
@@ -911,7 +917,7 @@ async fn import_playlist_url(
             }
             playlist_import::spotify_from_url(&resolved)
         } else if lower.contains("youtube.com") || lower.contains("youtu.be") {
-            playlist_import::youtube_from_url(&url)
+            playlist_import::youtube_from_url(&paths, &url)
         } else {
             Err("Pega un enlace de Spotify, YouTube o YouTube Music.".into())
         }
@@ -1175,9 +1181,9 @@ struct PlatformInfo {
 fn get_platform_info() -> PlatformInfo {
     PlatformInfo {
         os: platform::os_name(),
-        mobile: platform::IS_ANDROID,
+        mobile: platform::IS_MOBILE,
         streaming: true,
-        native_dialogs: !platform::IS_ANDROID,
+        native_dialogs: !platform::IS_MOBILE,
         mpris: platform::IS_LINUX,
     }
 }
@@ -1317,9 +1323,6 @@ async fn open_exportify_window(
             let _ = existing.unminimize();
             let _ = existing.set_focus();
             return Ok(());
-        }
-        if platform::IS_ANDROID {
-            return open_external("https://exportify.net/".to_string());
         }
         let inbox = state.paths.exportify_inbox();
         let _ = std::fs::create_dir_all(&inbox);
@@ -1648,7 +1651,7 @@ async fn download_import_tracks(
     let total_items = items.len();
     let epoch = state.data_epoch.load(Ordering::SeqCst);
     let mut config = state.config.lock().clone();
-    let dir = youtube::download_dir(&config);
+    let dir = youtube::download_dir(&config, &state.paths);
     std::fs::create_dir_all(&dir)
         .map_err(|error| format!("No se pudo crear la carpeta de descargas: {error}"))?;
     let canonical = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
@@ -1819,16 +1822,33 @@ fn resolve_cover_variant(paths: &Paths, name: &str, small: bool) -> Option<PathB
     paths.is_cover_file(name)
 }
 
+/// Rutas de la app para los protocolos `cover` y `wallpaper`. Se leen del estado
+/// porque en móvil dependen del `AppHandle` y se resuelven en `setup`. Tauri crea
+/// la ventana antes de `setup` y en Android el WebView pide recursos desde otro
+/// hilo, así que se espera un momento si el estado aún no está listo.
+fn protocol_paths<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<Arc<Paths>> {
+    for _ in 0..60 {
+        if let Some(state) = app.try_state::<AppState>() {
+            return Some(state.paths.clone());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    None
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let paths = Paths::new();
-    let cover_paths = paths.clone();
-    let wallpaper_paths = paths.clone();
-    let setup_paths = paths.clone();
+    let builder = tauri::Builder::default();
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let builder = builder.plugin(
+        tauri_plugin_opener::Builder::new()
+            .open_js_links_on_click(false)
+            .build(),
+    );
 
-    tauri::Builder::default()
-        .register_asynchronous_uri_scheme_protocol("cover", move |_app, request, responder| {
-            let paths = cover_paths.clone();
+    builder
+        .register_asynchronous_uri_scheme_protocol("cover", move |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
             let raw = request.uri().path().trim_start_matches('/').to_string();
             let small = request
                 .uri()
@@ -1836,22 +1856,25 @@ pub fn run() {
                 .is_some_and(|q| q.split('&').any(|pair| pair == "s=sm"));
             tauri::async_runtime::spawn_blocking(move || {
                 let name = paths::percent_decode(&raw);
-                let file = resolve_cover_variant(&paths, &name, small);
+                let file = protocol_paths(&app)
+                    .and_then(|paths| resolve_cover_variant(&paths, &name, small));
                 let mime = file.as_deref().map(mime_for).unwrap_or("image/jpeg");
                 responder.respond(serve_file(file, mime));
             });
         })
-        .register_asynchronous_uri_scheme_protocol("wallpaper", move |_app, request, responder| {
-            let paths = wallpaper_paths.clone();
+        .register_asynchronous_uri_scheme_protocol("wallpaper", move |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
             let raw = request.uri().path().trim_start_matches('/').to_string();
             tauri::async_runtime::spawn_blocking(move || {
                 let name = paths::percent_decode(&raw);
-                let file = paths.is_theme_file(&name);
+                let file = protocol_paths(&app).and_then(|paths| paths.is_theme_file(&name));
                 responder.respond(serve_file(file, "image/jpeg"));
             });
         })
         .setup(move |app| {
             let handle = app.handle().clone();
+            platform::register_app(&handle);
+            let setup_paths = Paths::for_app(&handle);
             let config = read_config(&setup_paths);
             let snapshot = library::load_cache(&setup_paths);
             let audio_settings = audio_settings_from_config(&config);

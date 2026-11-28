@@ -16,3 +16,6 @@ node_modules/
 /gen/schemas/
 __pycache__/
 *.pyc
+
+# Proyecto Xcode: se genera en la CI con `cargo tauri ios init`
+/gen/apple/

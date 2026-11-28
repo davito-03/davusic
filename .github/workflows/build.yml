@@ -192,10 +192,63 @@ jobs:
           path: dist-android/*.apk
           if-no-files-found: error
 
+  ios:
+    name: iOS · IPA sin firmar
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Instalar Tauri CLI y XcodeGen
+        run: |
+          curl -sSL -o "$RUNNER_TEMP/cargo-tauri.zip" \
+            "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v${TAURI_CLI_VERSION}/cargo-tauri-aarch64-apple-darwin.zip"
+          mkdir -p "$RUNNER_TEMP/cargo-tauri" "$HOME/.cargo/bin"
+          unzip -o "$RUNNER_TEMP/cargo-tauri.zip" -d "$RUNNER_TEMP/cargo-tauri"
+          install -m 0755 "$(find "$RUNNER_TEMP/cargo-tauri" -type f -name cargo-tauri | head -n 1)" "$HOME/.cargo/bin/cargo-tauri"
+          cargo tauri --version
+          command -v xcodegen >/dev/null || brew install xcodegen
+
+      # El proyecto Xcode no se versiona: se genera en cada compilación.
+      - name: Generar proyecto Xcode
+        run: cargo tauri ios init --ci
+
+      - name: Icono de Davusic
+        run: |
+          cargo tauri icon assets/icon.svg -o "$RUNNER_TEMP/icons" --ios-color '#08090f'
+          cp "$RUNNER_TEMP"/icons/ios/*.png gen/apple/Assets.xcassets/AppIcon.appiconset/
+
+      # Sin firma: KravaSigner, Sideloadly, AltStore, etc. la firman al instalar.
+      - name: Compilar IPA sin firmar
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "s"
+        run: cargo tauri ios build --ci --no-sign --target aarch64
+
+      - name: Preparar IPA
+        run: |
+          mkdir -p dist-ios
+          ipa="$(find gen/apple/build -type f -name '*.ipa' | head -n 1)"
+          test -n "$ipa"
+          cp "$ipa" dist-ios/davusic-ios-unsigned.ipa
+          unzip -l dist-ios/davusic-ios-unsigned.ipa | grep -E 'Payload/.+\.app/(Info\.plist|[^/]+)$' | head -n 20
+          ls -lh dist-ios
+
+      - name: Guardar artefactos
+        uses: actions/upload-artifact@v4
+        with:
+          name: davusic-ios
+          path: dist-ios/*.ipa
+          if-no-files-found: error
+
   release:
     name: Publicar release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows, android]
+    needs: [linux, windows, android, ios]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4

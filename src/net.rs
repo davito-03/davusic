@@ -1,5 +1,5 @@
 // Cliente HTTP compartido. Usamos el proveedor criptográfico ring para que la
-// compilación cruzada a Windows y Android no dependa de CMake/NASM de aws-lc.
+// compilación cruzada a Windows, Android e iOS no dependa de CMake/NASM de aws-lc.
 use std::sync::{Once, OnceLock};
 use std::time::Duration;
 
@@ -13,9 +13,32 @@ fn install_provider() {
     });
 }
 
+/// Certificados raíz de Mozilla incluidos en el binario.
+///
+/// En Android, `reqwest` usa por defecto `rustls-platform-verifier`, que necesita
+/// inicializarse por JNI con el `Context` de la app y un componente Kotlin propio.
+/// Sin eso, la primera conexión HTTPS termina en
+/// `panic!("Expect rustls-platform-verifier to be initialized")` y la app se cierra
+/// (era el cierre al buscar). Con las raíces incluidas no hace falta JNI.
+#[cfg(any(test, target_os = "android"))]
+fn bundled_root_certificates() -> Vec<reqwest::Certificate> {
+    webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok())
+        .collect()
+}
+
+#[cfg(any(test, target_os = "android"))]
+fn with_bundled_roots(builder: reqwest::blocking::ClientBuilder) -> reqwest::blocking::ClientBuilder {
+    builder.tls_certs_only(bundled_root_certificates())
+}
+
 pub fn blocking_client_builder() -> reqwest::blocking::ClientBuilder {
     install_provider();
-    reqwest::blocking::Client::builder()
+    let builder = reqwest::blocking::Client::builder();
+    #[cfg(target_os = "android")]
+    let builder = with_bundled_roots(builder);
+    builder
 }
 
 /// Cliente HTTP reutilizable con keep-alive y TLS `ring` para llamadas a APIs.
@@ -52,4 +75,41 @@ pub fn browser_client() -> Result<&'static reqwest::blocking::Client, String> {
         })
         .as_ref()
         .map_err(Clone::clone)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_roots_parse() {
+        // Todas las raíces de Mozilla deben poder cargarse en reqwest.
+        let roots = bundled_root_certificates();
+        assert!(roots.len() > 100, "solo {} raíces", roots.len());
+        assert_eq!(roots.len(), webpki_root_certs::TLS_SERVER_ROOT_CERTS.len());
+    }
+
+    /// Reproduce en escritorio la configuración TLS exacta de Android contra YouTube.
+    #[test]
+    #[ignore = "requiere conexión a Internet; ejecutar manualmente con --ignored"]
+    fn android_tls_config_reaches_youtube() {
+        install_provider();
+        let client = with_bundled_roots(reqwest::blocking::Client::builder())
+            .timeout(Duration::from_secs(20))
+            .build()
+            .expect("cliente con raíces incluidas");
+        for url in [
+            "https://www.youtube.com/generate_204",
+            "https://music.youtube.com/",
+            "https://lrclib.net/api/search?q=test",
+            "https://open.spotify.com/",
+        ] {
+            let response = client.get(url).send().unwrap_or_else(|e| panic!("{url}: {e}"));
+            assert!(
+                response.status().is_success() || response.status().is_redirection(),
+                "{url}: HTTP {}",
+                response.status()
+            );
+        }
+    }
 }
