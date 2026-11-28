@@ -48,6 +48,7 @@ async-std = { version = "1", features = ["attributes", "unstable"] }
 codegen-units = 1
 lto = "thin"
 opt-level = 3
+panic = "abort"
 strip = true
 
 [profile.dev]

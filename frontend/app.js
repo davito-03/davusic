@@ -148,6 +148,7 @@ const DEFAULT_PREFS = {
   accent: 'cyan',
   fontPack: 'davito',
   motion: 'full',
+  performance: 'gpu',
   volume: 0.78,
   contextTab: 'queue',
   searchHistory: [],
@@ -155,8 +156,10 @@ const DEFAULT_PREFS = {
   resumeSession: true,
 };
 
+const TEXT_COLLATOR = new Intl.Collator('es', { sensitivity: 'base', numeric: true });
+
 const FONT_PACKS = [
-  { id: 'davito', name: 'Davito', sans: 'Manrope', display: 'Instrument Serif', mono: 'JetBrains Mono' },
+  { id: 'davito', name: 'Davusic', sans: 'Manrope', display: 'Instrument Serif', mono: 'JetBrains Mono' },
   { id: 'hud', name: 'HUD', sans: 'Adwaita / Inter', display: 'Adwaita Sans', mono: 'JetBrains Mono' },
   { id: 'terminal', name: 'Terminal', sans: 'JetBrains Mono', display: 'JetBrains Mono', mono: 'IBM Plex Mono' },
   { id: 'editorial', name: 'Editorial', sans: 'Manrope', display: 'Instrument Serif', mono: 'IBM Plex Mono' },
@@ -167,9 +170,11 @@ const FONT_PACKS = [
 ];
 
 const DEFAULT_PROFILE = {
-  name: 'Davo',
-  handle: 'davito_03',
+  name: '',
+  handle: '',
   avatar: '',
+  avatarChar: '',
+  customized: false,
 };
 
 const state = {
@@ -179,11 +184,16 @@ const state = {
   allTracks: [],
   tracksById: new Map(),
   albums: [],
+  albumsById: new Map(),
   artists: [],
+  artistsById: new Map(),
   moods: [],
+  moodsById: new Map(),
   playlists: [],
+  playlistsById: new Map(),
   userPlaylists: [],
   likes: [],
+  likesSet: new Set(),
   recents: [],
   prefs: { ...DEFAULT_PREFS },
   view: { name: 'home', params: {} },
@@ -191,6 +201,7 @@ const state = {
   ui: {
     libraryFilter: 'all',
     librarySort: 'title',
+    playlistFilter: '',
     query: '',
     paletteItems: [],
     paletteIndex: 0,
@@ -205,9 +216,24 @@ const state = {
     menuTrack: null,
     addMenuTrack: null,
     booted: false,
+    localLoaded: false,
     importFilter: 'all',
     onlineSearch: { query: '', loading: false, results: [], error: '' },
     lyrics: { byId: {}, loading: {}, error: {} },
+    audio: {
+      loaded: false,
+      loading: false,
+      devices: [],
+      activeDevice: '',
+      settings: {
+        replay_gain: 'off',
+        crossfade_secs: 0,
+        eq_enabled: false,
+        eq_bands: [0, 0, 0, 0, 0],
+        audio_device: null,
+        youtube_codec: 'auto',
+      },
+    },
     factoryResetting: false,
   },
   signals: emptySignals(),
@@ -266,6 +292,8 @@ function newSpotifyState() {
     editClient: false,
     clientIdDraft: '',
     playlists: [],
+    selectedPlaylists: [],
+    playlistFilter: '',
     playlistsLoading: false,
     playlistsError: '',
     playlistsOffset: 0,
@@ -283,6 +311,8 @@ function newImportState() {
     step: 'source',
     bundle: null,
     selectedPlaylists: [],
+    useLocalMatches: true,
+    syncMode: 'merge',
     items: [],
     matches: [],
     selection: {},
@@ -397,27 +427,47 @@ function uid(prefix) {
   return `${prefix}-${Date.now().toString(36)}-${rand}`;
 }
 
+const PLACEHOLDER_COVER_CACHE = new Map();
+let CACHED_LIKED_COVER = '';
+
 function placeholderCover(label, accent = '#ffa094', accent2 = '#80e5d2') {
   const a = hex(accent);
   const b = hex(accent2, '#80e5d2');
   const text = String(label || 'A').trim().split(/\s+/).slice(0, 2).map((w) => w[0] || '').join('').toUpperCase() || 'A';
+  const cacheKey = `${text}|${a}|${b}`;
+  const hit = PLACEHOLDER_COVER_CACHE.get(cacheKey);
+  if (hit) return hit;
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="${a}"/><stop offset="1" stop-color="${b}"/></linearGradient><radialGradient id="r" cx="30%" cy="22%" r="80%"><stop offset="0" stop-color="#ffffff" stop-opacity=".28"/><stop offset="1" stop-color="#08070a" stop-opacity="0"/></radialGradient></defs><rect width="400" height="400" fill="#121016"/><rect width="400" height="400" fill="url(#g)" opacity=".52"/><rect width="400" height="400" fill="url(#r)"/><g stroke="#fff" stroke-opacity=".18" fill="none"><circle cx="200" cy="200" r="118"/><circle cx="200" cy="200" r="82"/><circle cx="200" cy="200" r="46"/></g><path d="M0 286 Q60 250 120 282 T240 278 T400 300 V400 H0Z" fill="#08070a" opacity=".46"/><text x="28" y="367" fill="#f5eee7" font-family="Manrope, sans-serif" font-size="43" font-weight="700" letter-spacing="-2">${esc(text)}</text></svg>`;
-  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  const uri = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  if (PLACEHOLDER_COVER_CACHE.size >= 256) {
+    const oldest = PLACEHOLDER_COVER_CACHE.keys().next().value;
+    if (oldest !== undefined) PLACEHOLDER_COVER_CACHE.delete(oldest);
+  }
+  PLACEHOLDER_COVER_CACHE.set(cacheKey, uri);
+  return uri;
 }
 
 function likedCover() {
+  if (CACHED_LIKED_COVER) return CACHED_LIKED_COVER;
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffa094"/><stop offset="1" stop-color="#9a5fbd"/></linearGradient></defs><rect width="400" height="400" fill="#1b1020"/><rect width="400" height="400" fill="url(#g)" opacity=".62"/><path d="M200 292c-58-36-92-70-92-112 0-27 20-47 45-47 19 0 34 11 47 32 13-21 28-32 47-32 25 0 45 20 45 47 0 42-34 76-92 112Z" fill="#fff" fill-opacity=".9"/></svg>`;
-  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  CACHED_LIKED_COVER = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  return CACHED_LIKED_COVER;
 }
 
-function coverSrc(item, fallbackLabel) {
-  if (item && item.cover) return item.cover;
+function coverSrc(item, fallbackLabel, small = false) {
+  if (item && item.cover) {
+    const url = String(item.cover);
+    if (small && url.startsWith('cover://localhost/') && !url.includes('?')) {
+      return `${url}?s=sm`;
+    }
+    return url;
+  }
   return placeholderCover(fallbackLabel || item?.title || item?.name || item?.artist || 'Davusic', item?.accent, item?.accent2);
 }
 
-function coverImg(item, cls = '', fallbackLabel = '') {
-  const src = coverSrc(item, fallbackLabel);
-  return `<img class="${esc(cls)}" src="${esc(src)}" alt="" loading="lazy" draggable="false">`;
+function coverImg(item, cls = '', fallbackLabel = '', small = false) {
+  const src = coverSrc(item, fallbackLabel, small);
+  return `<img class="${esc(cls)}" src="${esc(src)}" alt="" loading="lazy" decoding="async" draggable="false">`;
 }
 
 function setImage(img, src) {
@@ -448,13 +498,13 @@ function playlistMosaic(trackIds, cls = '') {
     if (covers.length >= 4) break;
   }
   if (!covers.length) {
-    return `<div class="playlist-mosaic ${cls}"><img src="${esc(placeholderCover('Davusic'))}" alt=""></div>`;
+    return `<div class="playlist-mosaic ${cls}"><img src="${esc(placeholderCover('Davusic'))}" alt="" loading="lazy" decoding="async"></div>`;
   }
   if (covers.length === 1) {
-    return `<div class="playlist-mosaic playlist-mosaic--single ${cls}"><img src="${esc(covers[0])}" alt=""></div>`;
+    return `<div class="playlist-mosaic playlist-mosaic--single ${cls}"><img src="${esc(covers[0])}" alt="" loading="lazy" decoding="async"></div>`;
   }
   while (covers.length < 4) covers.push(covers[covers.length % Math.max(1, new Set(covers).size)]);
-  return `<div class="playlist-mosaic ${cls}">${covers.slice(0, 4).map((src) => `<img src="${esc(src)}" alt="">`).join('')}</div>`;
+  return `<div class="playlist-mosaic ${cls}">${covers.slice(0, 4).map((src) => `<img src="${esc(src)}" alt="" loading="lazy" decoding="async">`).join('')}</div>`;
 }
 
 function toast(message, iconName = 'sparkle', ms = 3200) {
@@ -497,6 +547,7 @@ function applyPrefs() {
   else els.app.dataset.accent = accentId;
   if (p.motion === 'reduced') els.app.dataset.motion = 'reduced';
   else els.app.removeAttribute('data-motion');
+  els.app.dataset.perf = p.performance === 'eco' ? 'eco' : 'gpu';
   applyFonts();
   if (typeof clearWallpaperVars === 'function') clearWallpaperVars();
   state.player.volume = clamp(Number(p.volume) || 0.78, 0, 1);
@@ -585,61 +636,135 @@ function sourceLabel(track, options = {}) {
   return options.long ? 'Biblioteca local · sin conexión' : 'Archivo local';
 }
 
+let streamsSaveTimer = 0;
 function persistStreams() {
-  if (!IS_TAURI) writeStore(STORE.streams, state.stream.tracks || []);
-  persistCatalog();
+  if (!IS_TAURI) {
+    writeStore(STORE.streams, state.stream.tracks || []);
+    return;
+  }
+  window.clearTimeout(streamsSaveTimer);
+  streamsSaveTimer = window.setTimeout(() => {
+    inv('save_user_streams', {
+      streams: state.stream.tracks || [],
+    }).catch((error) => {
+      toast(`No se pudieron guardar los streams. ${esc(error?.message || error || '')}`, 'bell', 5200);
+    });
+  }, 140);
+}
+
+function streamIdentityKey(track) {
+  return `${fold(track?.title)}|${fold(track?.artist)}|${fold(track?.album || '')}`;
 }
 
 function streamIdFor(track) {
   const vid = youtubeVideoId(track?.uri || track?.path || track?.src || '');
   if (vid) return `stream-${vid}`;
-  return `stream-${fnv1a(`${fold(track?.title)}|${fold(track?.artist)}|${fold(track?.album || '')}`)}`;
+  return `stream-${fnv1a(streamIdentityKey(track))}`;
 }
 
-function adoptStreamTrack(raw, options = {}) {
-  const incoming = raw || {};
-  const uri = youtubeWatchUrl(incoming.uri || incoming.path || incoming.src || '');
-  const id = incoming.id && String(incoming.id).startsWith('stream-')
-    ? String(incoming.id)
-    : streamIdFor({ ...incoming, uri });
-  const track = normalizeTrack({
-    ...incoming,
-    id,
+function mergeStreamEntry(previous, incoming, track) {
+  // Reimportar la misma canción (p. ej. desde Spotify/Exportify) no debe pisar
+  // el enlace de YouTube resuelto al reproducirla, pero sí enriquecer metadatos.
+  const keepUri = youtubeVideoId(previous.uri) && !youtubeVideoId(track.uri);
+  const uri = keepUri ? previous.uri : (track.uri || previous.uri);
+  const spotifyUri = track.spotify_uri || previous.spotify_uri || '';
+  return {
+    ...previous,
+    ...track,
+    id: previous.id,
+    cover: track.cover || previous.cover,
+    album: (track.album && track.album !== 'Streaming') ? track.album : (previous.album || track.album),
+    year: track.year || previous.year || null,
+    genre: track.genre || previous.genre || '',
+    track_number: track.track_number || previous.track_number || null,
+    disc_number: track.disc_number || previous.disc_number || null,
+    isrc: track.isrc || previous.isrc || '',
+    spotify_uri: spotifyUri,
     uri,
-    path: '',
     src: uri,
-    cover: incoming.cover || youtubeCover(uri),
-    format: incoming.format || 'Streaming',
-    album: incoming.album || 'Streaming',
-    album_id: incoming.album_id || `stream-album-${fnv1a(`${fold(incoming.album || 'Streaming')}|${fold(incoming.artist || '')}`)}`,
-    artist_id: incoming.artist_id || `stream-artist-${fnv1a(fold(incoming.artist || 'Artista desconocido'))}`,
-    added_at: incoming.added_at || Date.now(),
-  }, 'stream');
+    duration: track.duration || previous.duration,
+    added_at: previous.added_at || track.added_at,
+  };
+}
+
+function buildStreamLookup() {
+  const list = Array.isArray(state.stream.tracks) ? state.stream.tracks : [];
+  const byId = new Map();
+  const byVideo = new Map();
+  const bySpotify = new Map();
+  const byMeta = new Map();
+  list.forEach((item, idx) => {
+    if (!item) return;
+    byId.set(item.id, idx);
+    const vid = youtubeVideoId(item.uri || '');
+    if (vid && !byVideo.has(vid)) byVideo.set(vid, idx);
+    if (item.spotify_uri && !bySpotify.has(item.spotify_uri)) bySpotify.set(item.spotify_uri, idx);
+    const mk = streamIdentityKey(item);
+    if (mk.length > 2 && !byMeta.has(mk)) byMeta.set(mk, idx);
+  });
+  return { list, byId, byVideo, bySpotify, byMeta };
+}
+
+function adoptStreamTracksBatch(rawTracks, options = {}) {
   if (!Array.isArray(state.stream.tracks)) state.stream.tracks = [];
-  const index = state.stream.tracks.findIndex((item) => item.id === track.id);
-  if (index >= 0) {
-    const previous = state.stream.tracks[index];
-    // Reimportar la misma canción (p. ej. desde Spotify) no debe pisar el
-    // enlace de YouTube que ya se resolvió al reproducirla.
-    const keepUri = youtubeVideoId(previous.uri) && !youtubeVideoId(track.uri);
-    const uri = keepUri ? previous.uri : (track.uri || previous.uri);
-    state.stream.tracks[index] = {
-      ...previous,
-      ...track,
-      cover: track.cover || previous.cover,
+  const lookup = buildStreamLookup();
+  const adopted = [];
+  for (const raw of rawTracks || []) {
+    const incoming = raw || {};
+    const uri = youtubeWatchUrl(incoming.uri || incoming.path || incoming.src || '');
+    const spotifyUri = incoming.spotify_uri
+      || (/^spotify:track:|open\.spotify\.com\/track\//i.test(String(incoming.uri || '')) ? String(incoming.uri) : '');
+    const id = incoming.id && String(incoming.id).startsWith('stream-')
+      ? String(incoming.id)
+      : streamIdFor({ ...incoming, uri });
+    const track = normalizeTrack({
+      ...incoming,
+      id,
       uri,
+      spotify_uri: spotifyUri,
+      path: '',
       src: uri,
-      duration: track.duration || previous.duration,
-      added_at: previous.added_at || track.added_at,
-    };
-  } else {
-    state.stream.tracks.push(track);
+      cover: incoming.cover || youtubeCover(uri),
+      format: incoming.format || 'Streaming',
+      album: incoming.album || 'Streaming',
+      album_id: incoming.album_id || `stream-album-${fnv1a(`${fold(incoming.album || 'Streaming')}|${fold(incoming.artist || '')}`)}`,
+      artist_id: incoming.artist_id || `stream-artist-${fnv1a(fold(incoming.artist || 'Artista desconocido'))}`,
+      added_at: incoming.added_at || Date.now(),
+    }, 'stream');
+
+    const vid = youtubeVideoId(track.uri);
+    const mk = streamIdentityKey(track);
+    let idx = lookup.byId.get(track.id);
+    if (idx === undefined && vid) idx = lookup.byVideo.get(vid);
+    if (idx === undefined && spotifyUri) idx = lookup.bySpotify.get(spotifyUri);
+    if (idx === undefined && mk.length > 2) idx = lookup.byMeta.get(mk);
+
+    if (idx !== undefined) {
+      const merged = mergeStreamEntry(lookup.list[idx], incoming, track);
+      lookup.list[idx] = merged;
+      if (merged.spotify_uri && !lookup.bySpotify.has(merged.spotify_uri)) lookup.bySpotify.set(merged.spotify_uri, idx);
+      const mvid = youtubeVideoId(merged.uri);
+      if (mvid && !lookup.byVideo.has(mvid)) lookup.byVideo.set(mvid, idx);
+      adopted.push(merged);
+    } else {
+      const newIdx = lookup.list.length;
+      lookup.list.push(track);
+      lookup.byId.set(track.id, newIdx);
+      if (vid) lookup.byVideo.set(vid, newIdx);
+      if (spotifyUri) lookup.bySpotify.set(spotifyUri, newIdx);
+      if (mk.length > 2) lookup.byMeta.set(mk, newIdx);
+      adopted.push(track);
+    }
   }
   if (!options.silent) {
     persistStreams();
     rebuildLibrary();
   }
-  return state.stream.tracks.find((item) => item.id === track.id) || track;
+  return adopted;
+}
+
+function adoptStreamTrack(raw, options = {}) {
+  return adoptStreamTracksBatch([raw], options)[0];
 }
 
 function collectionsFromStream(tracks) {
@@ -705,6 +830,8 @@ function normalizeTrack(track, source) {
     src: t.src || t.path || uri || '',
     path: resolvedSource === 'stream' ? '' : (t.path || (resolvedSource === 'local' ? t.src : '')),
     uri,
+    spotify_uri: t.spotify_uri || '',
+    isrc: t.isrc || '',
     cover: t.cover || youtubeCover(uri),
     accent: hex(t.accent, '#ffa094'),
     accent2: hex(t.accent2, '#80e5d2'),
@@ -748,7 +875,12 @@ function setLocalLibrary(lib) {
 function rebuildLibrary() {
   const demo = state.demo;
   const local = state.local;
-  const streamTracks = (state.stream.tracks || []).map((track) => normalizeTrack(track, 'stream'));
+  const rawStream = state.stream.tracks || [];
+  const streamTracks = rawStream.map((track) => (
+    track && track.source === 'stream' && typeof track.id === 'string' && typeof track.album_id === 'string' && typeof track.artist_id === 'string'
+      ? track
+      : normalizeTrack(track, 'stream')
+  ));
   state.stream.tracks = streamTracks;
   const includeDemo = !IS_TAURI || MOBILE_PREVIEW;
   const demoTracks = includeDemo ? demo.tracks : [];
@@ -777,6 +909,8 @@ function rebuildLibrary() {
   const streamCols = collectionsFromStream(streamTracks);
   state.albums = [...demoAlbums, ...localAlbums, ...streamCols.albums];
   state.artists = [...demoArtists, ...localArtists, ...streamCols.artists];
+  state.albumsById = new Map(state.albums.map((a) => [a.id, a]));
+  state.artistsById = new Map(state.artists.map((a) => [a.id, a]));
 
   const moodGenres = {
     'mood-night': ['synthwave', 'dream pop', 'lo-fi', 'indie'],
@@ -804,17 +938,24 @@ function rebuildLibrary() {
     const ids = [...new Set(tracks.map((t) => t.id))].slice(0, 14);
     return { ...m, mood: true, track_ids: ids };
   }).filter((mood) => includeDemo || (mood.track_ids || []).length >= 2);
+  state.moodsById = new Map(state.moods.map((m) => [m.id, m]));
 
+  // No borramos IDs locales de state.userPlaylists antes de que cargue la biblioteca
+  // local (o si una carpeta externa se desmonta temporalmente): solo filtramos la vista.
   state.userPlaylists = state.userPlaylists.map((p) => ({
     ...p,
     source: p.source || 'user',
-    track_ids: (p.track_ids || []).filter((id) => state.tracksById.has(id) || String(id).startsWith('stream-')),
+    track_ids: Array.isArray(p.track_ids) ? p.track_ids : [],
   }));
   state.playlists = [...(includeDemo ? demo.playlists : []), ...state.userPlaylists]
     .map((p) => ({ ...p, track_ids: (p.track_ids || []).filter((id) => state.tracksById.has(id) || String(id).startsWith('stream-')) }));
+  state.playlistsById = new Map(state.playlists.map((p) => [p.id, p]));
+  state.likesSet = new Set(state.likes || []);
 
-  pruneSignals();
+  if (!IS_TAURI || state.ui.localLoaded) pruneSignals();
   state.recs = null;
+  state.ui.libraryEpoch = (state.ui.libraryEpoch || 0) + 1;
+  state.ui.sortedCache = null;
 }
 
 function trackFromId(id) {
@@ -822,23 +963,24 @@ function trackFromId(id) {
 }
 
 function albumById(id) {
-  return state.albums.find((a) => a.id === id) || null;
+  return state.albumsById.get(id) || null;
 }
 
 function artistById(id) {
-  return state.artists.find((a) => a.id === id) || null;
+  return state.artistsById.get(id) || null;
 }
 
 function playlistById(id) {
-  return state.playlists.find((p) => p.id === id) || null;
+  return state.playlistsById.get(id) || null;
 }
 
 function userPlaylistById(id) {
-  return state.playlists.find((p) => p.id === id && p.source !== 'demo') || null;
+  const playlist = state.playlistsById.get(id);
+  return playlist && playlist.source !== 'demo' ? playlist : null;
 }
 
 function moodById(id) {
-  return state.moods.find((m) => m.id === id) || null;
+  return state.moodsById.get(id) || null;
 }
 
 function albumForTrack(track) {
@@ -931,26 +1073,55 @@ function searchTokens(query) {
   return fold(query).split(/\s+/).filter(Boolean).slice(0, 8);
 }
 
-function scoreSearchFields(fields, tokens, phrase, strict = true) {
-  const normalized = fields.map((field) => fold(field || ''));
-  const haystack = normalized.join(' ');
+const SEARCH_FOLD_CACHE = new WeakMap();
+
+function searchEntryFor(item, fieldsFor) {
+  if (item && typeof item === 'object') {
+    const epoch = state.ui.libraryEpoch || 0;
+    const cached = SEARCH_FOLD_CACHE.get(item);
+    if (cached && cached.epoch === epoch) return cached;
+    const norm = fieldsFor(item).map((field) => fold(field || ''));
+    const entry = { epoch, norm, hay: norm.join(' ') };
+    SEARCH_FOLD_CACHE.set(item, entry);
+    return entry;
+  }
+  const norm = fieldsFor(item).map((field) => fold(field || ''));
+  return { epoch: 0, norm, hay: norm.join(' ') };
+}
+
+function scoreSearchEntry(entry, tokens, phrase, strict = true) {
   if (!tokens.length) return 0;
-  const matches = tokens.map((token) => haystack.includes(token));
-  if (strict && !matches.every(Boolean)) return -1;
-  const used = strict ? tokens : tokens.filter((_, index) => matches[index]);
-  if (!used.length) return -1;
+  const normalized = entry.norm;
+  const haystack = entry.hay;
+  let used = tokens;
+  if (strict) {
+    for (let i = 0; i < tokens.length; i += 1) {
+      if (!haystack.includes(tokens[i])) return -1;
+    }
+  } else {
+    used = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      if (haystack.includes(tokens[i])) used.push(tokens[i]);
+    }
+    if (!used.length) return -1;
+  }
   let score = 0;
-  used.forEach((token) => {
-    if (normalized[0] === token) score += 48;
-    else if (normalized[0].startsWith(token)) score += 32;
-    else if (normalized[0].includes(token)) score += 21;
-    normalized.slice(1).forEach((field, index) => {
-      if (field === token) score += Math.max(8, 24 - index * 3);
-      else if (field.startsWith(token)) score += Math.max(6, 18 - index * 3);
-      else if (field.includes(token)) score += Math.max(4, 12 - index * 2);
-    });
-  });
-  if (phrase && haystack.includes(phrase)) score += normalized[0].includes(phrase) ? 30 : 18;
+  const first = normalized[0] || '';
+  for (let u = 0; u < used.length; u += 1) {
+    const token = used[u];
+    if (first === token) score += 48;
+    else if (first.startsWith(token)) score += 32;
+    else if (first.includes(token)) score += 21;
+    for (let idx = 1; idx < normalized.length; idx += 1) {
+      const field = normalized[idx];
+      if (!field) continue;
+      const offset = idx - 1;
+      if (field === token) score += Math.max(8, 24 - offset * 3);
+      else if (field.startsWith(token)) score += Math.max(6, 18 - offset * 3);
+      else if (field.includes(token)) score += Math.max(4, 12 - offset * 2);
+    }
+  }
+  if (phrase && haystack.includes(phrase)) score += first.includes(phrase) ? 30 : 18;
   return score;
 }
 
@@ -961,7 +1132,7 @@ function rankedSearch(items, fieldsFor, query, bonusFor = null) {
   const rank = (strict) => {
     const out = [];
     for (const item of items) {
-      const score = scoreSearchFields(fieldsFor(item), tokens, phrase, strict);
+      const score = scoreSearchEntry(searchEntryFor(item, fieldsFor), tokens, phrase, strict);
       if (score < 0) continue;
       out.push({ item, score: score + (bonusFor ? Number(bonusFor(item)) || 0 : 0) });
     }
@@ -977,7 +1148,7 @@ function trackAffinityBonus(track) {
   const signal = state.signals.tracks?.[track.id];
   const plays = Number(signal?.plays) || 0;
   const completed = Number(signal?.completes) || 0;
-  return (state.likes.includes(track.id) ? 7 : 0) + Math.min(7, plays * 1.3) + Math.min(3, completed) + (track.source === 'local' ? 1 : 0);
+  return (state.likesSet.has(track.id) ? 7 : 0) + Math.min(7, plays * 1.3) + Math.min(3, completed) + (track.source === 'local' ? 1 : 0);
 }
 
 function searchTracks(query) {
@@ -1043,6 +1214,10 @@ function playbackRequest(track) {
     uri: track.uri || '',
     cover: track.cover || '',
     accent: track.accent || '',
+    replay_gain_db: Number.isFinite(Number(track.replay_gain_db)) ? Number(track.replay_gain_db) : null,
+    replay_gain_peak: Number.isFinite(Number(track.replay_gain_peak)) ? Number(track.replay_gain_peak) : null,
+    replay_gain_album_db: Number.isFinite(Number(track.replay_gain_album_db)) ? Number(track.replay_gain_album_db) : null,
+    replay_gain_album_peak: Number.isFinite(Number(track.replay_gain_album_peak)) ? Number(track.replay_gain_album_peak) : null,
   };
 }
 
@@ -1117,6 +1292,7 @@ function navigate(name, params = {}, options = {}) {
     if (options.focus !== false) els.view.focus({ preventScroll: true });
     return;
   }
+  if (!same) state.ui.playlistFilter = '';
   closeMenus();
   closeSheets();
   if (options.replace) {
@@ -1202,7 +1378,9 @@ function renderView() {
   else if (v.name === 'mood') html = renderMood(v.params.id);
   else html = emptyState('compass', 'Nada por aquí', 'Esta vista no existe. Vuelve al inicio.', '<button class="btn btn--primary" data-open="home">Volver al inicio</button>');
 
+  virtualLists.clear();
   els.view.innerHTML = html;
+  scheduleVirtualSync();
   document.title = viewTitle();
   updatePlaybackClasses();
   updateLyricsHighlight();
@@ -1274,11 +1452,11 @@ function quickCard({ open, play, cover, title, sub, accent = '#ffa094', playing 
 function mediaCard(item, type, options = {}) {
   const isArtist = type === 'artist';
   const key = `${type}:${item.id}`;
-  const ctx = collectContext(key);
+  const trackCount = (item.track_ids || []).length;
   const playing = isContextPlaying(key);
   const cover = options.mosaic ? playlistMosaic(item.track_ids || []) : coverImg(item, '', item.title || item.name);
   const title = esc(item.title || item.name || 'Sin título');
-  const sub = esc(options.sub || (isArtist ? (item.genres || []).slice(0, 2).join(' · ') || plural(ctx.ids.length, 'canción', 'canciones') : `${item.artist || ''}${item.year ? ` · ${item.year}` : ''}`));
+  const sub = esc(options.sub || (isArtist ? (item.genres || []).slice(0, 2).join(' · ') || plural(trackCount, 'canción', 'canciones') : `${item.artist || ''}${item.year ? ` · ${item.year}` : ''}`));
   const badge = options.badge ? `<span class="media-card__badge">${esc(options.badge)}</span>` : '';
   return `<article class="media-card ${isArtist ? 'media-card--artist' : ''} ${playing ? 'is-playing' : ''}" data-open="${esc(key)}" data-card-context="${esc(key)}" tabindex="0" aria-label="${title}">
     <div class="media-card__art" style="--card-accent-rgb:${rgbTriplet(item.accent)}">
@@ -1295,7 +1473,7 @@ function mediaCard(item, type, options = {}) {
 function trackRow(track, index, contextKey, options = {}) {
   if (!track) return '';
   const current = state.player.trackId === track.id;
-  const liked = state.likes.includes(track.id);
+  const liked = state.likesSet.has(track.id);
   const number = options.number != null ? options.number : (track.track_number || index + 1);
   const compact = options.compact ? 'tracklist--compact' : '';
   return `<div class="track-row ${current ? 'is-current' : ''}" data-row-track="${esc(track.id)}" data-context-key="${esc(contextKey)}" draggable="true" tabindex="0" aria-label="${esc(track.title)} de ${esc(track.artist)}">
@@ -1304,7 +1482,7 @@ function trackRow(track, index, contextKey, options = {}) {
       <svg class="ico player-glyph"><use href="#i-play"/></svg>
       <span class="equalizer"><span></span><span></span><span></span><span></span></span>
     </div>
-    <div class="track-row__cover">${coverImg(track, '', track.title)}</div>
+    <div class="track-row__cover">${coverImg(track, '', track.title, true)}</div>
     <div class="track-row__main">
       <div class="track-row__title">${esc(track.title)}</div>
       <div class="track-row__artist">${esc(track.artist)}${options.showGenre && track.genre ? ` · ${esc(track.genre)}` : ''}</div>
@@ -1320,20 +1498,87 @@ function trackRow(track, index, contextKey, options = {}) {
   </div>`;
 }
 
+const virtualLists = new Map();
+let virtualSyncRaf = 0;
+
+function scheduleVirtualSync() {
+  if (!virtualLists.size || virtualSyncRaf) return;
+  virtualSyncRaf = window.requestAnimationFrame(() => {
+    virtualSyncRaf = 0;
+    syncVirtualLists();
+  });
+}
+
+function syncVirtualLists() {
+  if (!virtualLists.size || !els.mainScroll) return;
+  const mainRect = els.mainScroll.getBoundingClientRect();
+  const viewportH = Math.max(300, mainRect.height || window.innerHeight || 720);
+  const overscan = 10;
+
+  for (const [vid, entry] of virtualLists.entries()) {
+    const host = qs(`[data-virtual-list="${vid}"]`, els.view);
+    const stage = host ? qs('.vlist-stage', host) : null;
+    if (!host || !stage) {
+      virtualLists.delete(vid);
+      continue;
+    }
+    const total = entry.tracks.length;
+    const stageRect = stage.getBoundingClientRect();
+    const offsetTop = Math.max(0, mainRect.top - stageRect.top);
+    const nextStart = clamp(Math.floor(offsetTop / entry.rowH) - overscan, 0, Math.max(0, total - 1));
+    const nextEnd = clamp(Math.ceil((offsetTop + viewportH) / entry.rowH) + overscan, nextStart + 1, total);
+
+    const atEdges = (nextStart === 0 && entry.start !== 0) || (nextEnd === total && entry.end !== total);
+    if (!atEdges && Math.abs(nextStart - entry.start) < 4 && Math.abs(nextEnd - entry.end) < 4) {
+      continue;
+    }
+    entry.start = nextStart;
+    entry.end = nextEnd;
+    stage.style.paddingTop = `${nextStart * entry.rowH}px`;
+    stage.style.paddingBottom = `${Math.max(0, total - nextEnd) * entry.rowH}px`;
+    stage.innerHTML = entry.tracks
+      .slice(nextStart, nextEnd)
+      .map((track, idx) => trackRow(track, nextStart + idx, entry.contextKey, { ...entry.options, hideAlbum: entry.simple }))
+      .join('');
+  }
+}
+
 function tracklist(tracks, contextKey, options = {}) {
   const list = (tracks || []).filter(Boolean);
   if (!list.length) {
     return options.emptyHtml || `<div class="inline-empty">${options.emptyText || 'No hay canciones aquí todavía.'}</div>`;
   }
+  const simple = options.simple !== false;
+  const head = simple
+    ? `<div class="tracklist__head"><span>#</span><span></span><span>Título</span><span style="text-align:right">Duración</span><span></span></div>`
+    : `<div class="tracklist__head"><span>#</span><span></span><span>Título</span><span>Álbum</span><span>Duración</span><span></span></div>`;
+
+  if (!options.limit && list.length >= 100) {
+    const vid = uid('vl');
+    const rowH = options.compact ? 50 : 58;
+    const initialEnd = Math.min(list.length, 32);
+    virtualLists.set(vid, {
+      tracks: list,
+      contextKey,
+      options,
+      simple,
+      rowH,
+      start: 0,
+      end: initialEnd,
+    });
+    return `<div class="tracklist tracklist--virtual ${simple ? 'tracklist--simple' : ''} ${options.compact ? 'tracklist--compact' : ''}" data-virtual-list="${vid}">
+      ${options.hideHead ? '' : head}
+      <div class="vlist-stage" style="padding-top:0px;padding-bottom:${Math.max(0, list.length - initialEnd) * rowH}px">
+        ${list.slice(0, initialEnd).map((track, idx) => trackRow(track, idx, contextKey, { ...options, hideAlbum: simple })).join('')}
+      </div>
+    </div>`;
+  }
+
   const windowSize = options.window || 80;
   const shown = options.limit
     ? Math.min(options.limit, list.length)
     : Math.min(list.length, state.ui.listWindow[contextKey] || windowSize);
   const visible = list.slice(0, shown);
-  const simple = options.simple !== false;
-  const head = simple
-    ? `<div class="tracklist__head"><span>#</span><span></span><span>Título</span><span style="text-align:right">Duración</span><span></span></div>`
-    : `<div class="tracklist__head"><span>#</span><span></span><span>Título</span><span>Álbum</span><span>Duración</span><span></span></div>`;
   const more = shown < list.length
     ? `<div class="list-more"><button class="btn btn--soft" data-list-more="${esc(contextKey)}" data-list-total="${list.length}">Mostrar más (${shown} de ${list.length})</button></div>`
     : '';
@@ -1536,18 +1781,32 @@ function renderExplore() {
 /* ---------- biblioteca ---------- */
 
 function sortedLocalTracks() {
+  const epoch = state.ui.libraryEpoch || 0;
+  const mode = state.ui.librarySort || 'title';
+  const cached = state.ui.sortedCache;
+  if (cached && cached.epoch === epoch && cached.mode === mode) return cached.tracks;
   const seen = new Set();
   const tracks = [];
-  [...state.local.tracks, ...state.allTracks.filter((track) => track.source === 'stream')].forEach((track) => {
-    if (!track || seen.has(track.id)) return;
+  for (const track of state.local.tracks || []) {
+    if (!track || seen.has(track.id)) continue;
     seen.add(track.id);
     tracks.push(track);
-  });
-  const mode = state.ui.librarySort;
-  if (mode === 'artist') tracks.sort((a, b) => a.artist.localeCompare(b.artist) || a.album.localeCompare(b.album) || (a.track_number || 0) - (b.track_number || 0));
-  else if (mode === 'album') tracks.sort((a, b) => a.album.localeCompare(b.album) || (a.track_number || 0) - (b.track_number || 0));
-  else if (mode === 'recent') tracks.sort((a, b) => (b.added_at || 0) - (a.added_at || 0));
-  else tracks.sort((a, b) => a.title.localeCompare(b.title));
+  }
+  for (const track of state.allTracks || []) {
+    if (!track || track.source !== 'stream' || seen.has(track.id)) continue;
+    seen.add(track.id);
+    tracks.push(track);
+  }
+  if (mode === 'artist') {
+    tracks.sort((a, b) => TEXT_COLLATOR.compare(a.artist, b.artist) || TEXT_COLLATOR.compare(a.album, b.album) || (a.track_number || 0) - (b.track_number || 0));
+  } else if (mode === 'album') {
+    tracks.sort((a, b) => TEXT_COLLATOR.compare(a.album, b.album) || (a.track_number || 0) - (b.track_number || 0));
+  } else if (mode === 'recent') {
+    tracks.sort((a, b) => (b.added_at || 0) - (a.added_at || 0));
+  } else {
+    tracks.sort((a, b) => TEXT_COLLATOR.compare(a.title, b.title));
+  }
+  state.ui.sortedCache = { epoch, mode, tracks };
   return tracks;
 }
 
@@ -1584,18 +1843,34 @@ function renderLibrary() {
 
   const emptyLibrary = `<section class="section section--tight">${emptyState('folder-plus', 'Tu biblioteca empieza aquí', 'Añade una carpeta, importa un ZIP o conecta Spotify. Las playlists se guardan como referencia y se streamean al pulsar play.', `<button class="btn btn--primary" data-import>${icon('folder-plus')} Importar música</button><button class="btn btn--ghost" data-open="search">${icon('search')} Buscar canciones</button>`)}</section>`;
 
+  const albumLimit = filter === 'albums'
+    ? (state.ui.listWindow['lib-albums'] || 60)
+    : (state.ui.listWindow['lib-albums'] || 24);
+  const visibleAlbums = albums.slice(0, albumLimit);
+  const albumsMore = albumLimit < albums.length
+    ? `<div class="list-more"><button class="btn btn--soft" data-list-more="lib-albums" data-list-total="${albums.length}" data-list-step="60">Mostrar más álbumes (${visibleAlbums.length} de ${albums.length})</button></div>`
+    : '';
   const albumsSection = albums.length ? `<section class="section">
-    ${sectionHead('Colecciones', 'Álbumes <em>locales</em>', '')}
-    <div class="media-grid media-grid--six">${albums.map((a) => mediaCard(a, 'album')).join('')}</div>
+    ${sectionHead('Colecciones', 'Álbumes', `<span class="section-head__link">${plural(albums.length, 'álbum', 'álbumes')}</span>`)}
+    <div class="media-grid media-grid--six">${visibleAlbums.map((a) => mediaCard(a, 'album')).join('')}</div>
+    ${albumsMore}
   </section>` : '';
 
+  const artistLimit = filter === 'artists'
+    ? (state.ui.listWindow['lib-artists'] || 60)
+    : (state.ui.listWindow['lib-artists'] || 24);
+  const visibleArtists = artists.slice(0, artistLimit);
+  const artistsMore = artistLimit < artists.length
+    ? `<div class="list-more"><button class="btn btn--soft" data-list-more="lib-artists" data-list-total="${artists.length}" data-list-step="60">Mostrar más artistas (${visibleArtists.length} de ${artists.length})</button></div>`
+    : '';
   const artistsSection = artists.length ? `<section class="section">
-    ${sectionHead('Cercanos', 'Artistas <em>locales</em>', '')}
-    <div class="media-grid media-grid--six">${artists.map((a) => mediaCard(a, 'artist')).join('')}</div>
+    ${sectionHead('Cercanos', 'Artistas', `<span class="section-head__link">${plural(artists.length, 'artista', 'artistas')}</span>`)}
+    <div class="media-grid media-grid--six">${visibleArtists.map((a) => mediaCard(a, 'artist')).join('')}</div>
+    ${artistsMore}
   </section>` : '';
 
   const tracksSection = tracks.length ? `<section class="section">
-    ${sectionHead('Todas las pistas', 'Canciones <em>locales</em>', `<span class="section-head__link">${plural(tracks.length, 'pista', 'pistas')}</span>`)}
+    ${sectionHead('Todas las pistas', 'Canciones', `<span class="section-head__link">${plural(tracks.length, 'pista', 'pistas')}</span>`)}
     <div class="filter-row">
       <select class="sort-select" data-library-sort aria-label="Ordenar canciones">
         <option value="title" ${state.ui.librarySort === 'title' ? 'selected' : ''}>Título A–Z</option>
@@ -1947,7 +2222,7 @@ function renderAlbum(id) {
   return `<section class="detail-hero" style="--detail-cover:${cssUrl(coverSrc(album))};--hero-accent:${hex(album.accent)};--hero-accent-rgb:${rgbTriplet(album.accent)}">
     <div class="detail-cover">${coverImg(album, '', album.title)}</div>
     <div class="detail-hero__copy">
-      <div class="detail-type"><span class="status-dot"></span> Álbum ${album.source === 'demo' ? '· demo' : '· local'}</div>
+      <div class="detail-type"><span class="status-dot"></span> Álbum ${album.source === 'demo' ? '· demo' : album.source === 'stream' ? '· streaming' : '· local'}</div>
       <h1 class="detail-title">${esc(album.title)}</h1>
       <p class="detail-desc">${tracks.length ? `Escucha ${esc(album.title)} de principio a fin. ${album.year ? `Publicado en ${album.year}.` : ''} Sin cortes publicitarios.` : 'Esta colección aún no tiene pistas disponibles.'}</p>
       <div class="detail-meta">
@@ -1982,14 +2257,19 @@ function renderArtist(id) {
     return `${pageHead('Artista', 'No encontrado', 'Este artista ya no está en tu biblioteca.')}${emptyState('mic', 'Artista no disponible', 'Puede que hayas quitado la carpeta que contenía sus archivos.', `<button class="btn btn--primary" data-open="library">${icon('library')} Ir a la biblioteca</button>`)}`;
   }
   const tracks = (artist.track_ids || []).map(trackFromId).filter(Boolean);
+  const trackIds = new Set(tracks.map((t) => t.id));
   const albums = state.albums.filter((a) => a.artist === artist.name || (tracks[0] && a.id === albumForTrack(tracks[0])?.id));
-  const playlists = state.playlists.filter((p) => (p.track_ids || []).some((tid) => tracks.some((t) => t.id === tid)));
+  const playlists = state.playlists.filter((p) => (p.track_ids || []).some((tid) => trackIds.has(tid)));
   const seconds = tracks.reduce((s, t) => s + t.duration, 0);
   const key = `artist:${artist.id}`;
+  const recentRank = new Map();
+  state.recents.forEach((r, idx) => {
+    if (!recentRank.has(r.id)) recentRank.set(r.id, idx);
+  });
   const popular = tracks.slice().sort((a, b) => {
-    const ar = state.recents.findIndex((r) => r.id === a.id);
-    const br = state.recents.findIndex((r) => r.id === b.id);
-    return (ar === -1 ? 999 : ar) - (br === -1 ? 999 : br);
+    const ar = recentRank.has(a.id) ? recentRank.get(a.id) : 999;
+    const br = recentRank.has(b.id) ? recentRank.get(b.id) : 999;
+    return ar - br;
   }).slice(0, 8);
   return `<section class="detail-hero artist-hero" style="--detail-cover:${cssUrl(coverSrc(artist))};--hero-accent:${hex(artist.accent || tracks[0]?.accent)};--hero-accent-rgb:${rgbTriplet(artist.accent || tracks[0]?.accent)}">
     <div class="detail-cover detail-cover--round">${coverImg(artist, '', artist.name)}</div>
@@ -2028,6 +2308,24 @@ function renderArtist(id) {
 
 /* ---------- detalle: playlist ---------- */
 
+function filterPlaylistTracks(tracks, filterText) {
+  const filterTokens = filterText ? searchTokens(filterText) : [];
+  if (!filterTokens.length) return tracks;
+  return tracks.filter((t) => {
+    const entry = searchEntryFor(t, (item) => [item.title, item.artist, item.album, item.genre, item.album_artist]);
+    for (let i = 0; i < filterTokens.length; i += 1) {
+      if (!entry.hay.includes(filterTokens[i])) return false;
+    }
+    return true;
+  });
+}
+
+function playlistTracklistMarkup(tracks, visibleTracks, key, filterText) {
+  if (visibleTracks.length) return `<div class="tracklist-wrap">${tracklist(visibleTracks, key, { simple: true, showGenre: true })}</div>`;
+  if (tracks.length) return `<div class="inline-empty">No hay canciones que coincidan con «${esc(filterText)}».</div>`;
+  return emptyState('music', 'Playlist vacía', 'Añade canciones desde el menú de cualquier pista. Aquí no hay relleno automático.', `<button class="btn btn--primary" data-open="library">${icon('library')} Buscar música</button><button class="btn btn--ghost" data-open="explore">${icon('compass')} Explorar</button>`);
+}
+
 function renderPlaylist(id) {
   const playlist = playlistById(id);
   if (!playlist) {
@@ -2037,8 +2335,11 @@ function renderPlaylist(id) {
   const key = `playlist:${playlist.id}`;
   const seconds = tracks.reduce((s, t) => s + t.duration, 0);
   const isUser = playlist.source !== 'demo';
+  const filterText = String(state.ui.playlistFilter || '').trim();
+  const visibleTracks = filterPlaylistTracks(tracks, filterText);
+  const fromSpotifyOrExportify = isUser && /spotify|exportify/i.test(`${playlist.description || ''} ${tracks[0]?.spotify_uri || ''}`);
   return `<section class="detail-hero" style="--detail-cover:${cssUrl(tracks[0] ? coverSrc(tracks[0]) : coverSrc(playlist))};--hero-accent:${hex(playlist.accent || tracks[0]?.accent)};--hero-accent-rgb:${rgbTriplet(playlist.accent || tracks[0]?.accent)}">
-    <div class="detail-cover">${playlist.cover ? `<img src="${esc(playlist.cover)}" alt="">` : playlistMosaic(playlist.track_ids)}${isUser ? `<button class="btn btn--soft cover-edit" data-edit-playlist-cover="${esc(playlist.id)}">${icon('image')} Portada</button>` : ''}</div>
+    <div class="detail-cover">${playlist.cover ? `<img src="${esc(playlist.cover)}" alt="" loading="lazy" decoding="async">` : playlistMosaic(playlist.track_ids)}${isUser ? `<button class="btn btn--soft cover-edit" data-edit-playlist-cover="${esc(playlist.id)}">${icon('image')} Portada</button>` : ''}</div>
     <div class="detail-hero__copy">
       <div class="detail-type"><span class="status-dot"></span> Playlist ${isUser ? '· tuya' : '· incluida'}</div>
       <h1 class="detail-title detail-title--serif">${esc(playlist.name)}</h1>
@@ -2050,12 +2351,18 @@ function renderPlaylist(id) {
         <span class="detail-actions__separator"></span>
         <button class="icon-btn" data-queue-context="${esc(key)}" aria-label="Añadir a la cola" title="Añadir a la cola">${icon('queue')}</button>
         ${isUser && tracks.length ? `<button class="icon-btn" data-exportify-playlist="${esc(playlist.id)}" aria-label="Exportar CSV compatible con Exportify" title="Exportar CSV para Exportify">${icon('download')}</button>` : ''}
+        ${fromSpotifyOrExportify ? `<button class="btn btn--soft" data-open-exportify-sync title="Actualizar con Exportify">${icon('globe')} Exportify</button>` : ''}
         ${isUser ? `<button class="icon-btn" data-delete-playlist="${esc(playlist.id)}" aria-label="Eliminar playlist" title="Eliminar playlist">${icon('trash')}</button>` : ''}
       </div>
     </div>
   </section>
   <div class="detail-body">
-    ${tracks.length ? `<div class="tracklist-wrap">${tracklist(tracks, key, { simple: true, showGenre: true })}</div>` : emptyState('music', 'Playlist vacía', 'Añade canciones desde el menú de cualquier pista. Aquí no hay relleno automático.', `<button class="btn btn--primary" data-open="library">${icon('library')} Buscar música</button><button class="btn btn--ghost" data-open="explore">${icon('compass')} Explorar</button>`)}
+    ${tracks.length > 12 ? `<div class="playlist-filter-row">
+      <input class="import-input" type="search" data-playlist-filter data-playlist-id="${esc(playlist.id)}" value="${esc(state.ui.playlistFilter || '')}" placeholder="Filtrar canciones en esta playlist…" autocomplete="off" spellcheck="false" aria-label="Filtrar playlist">
+      <button class="link-btn" data-clear-playlist-filter ${filterText ? '' : 'hidden'}>Limpiar</button>
+      <span class="playlist-filter-count">${filterText ? `${visibleTracks.length} de ${tracks.length}` : plural(tracks.length, 'pista', 'pistas')}</span>
+    </div>` : ''}
+    <div class="playlist-tracklist-region">${playlistTracklistMarkup(tracks, visibleTracks, key, filterText)}</div>
     ${tracks.length ? `<section class="detail-section">
       ${sectionHead('Sigue el hilo', 'Añade más <em>después</em>', '')}
       <div class="quick-grid">${state.playlists.filter((p) => p.id !== playlist.id).slice(0, 4).map((p) => quickCard({
@@ -2134,7 +2441,7 @@ function updatePlaybackClasses() {
     if (use) use.setAttribute('href', `#i-${active && state.player.playing ? 'pause' : 'play'}`);
     el.setAttribute('aria-label', active && state.player.playing ? 'Pausar' : 'Reproducir');
   });
-  const liked = currentId ? state.likes.includes(currentId) : false;
+  const liked = currentId ? state.likesSet.has(currentId) : false;
   if (els.playerLike) {
     els.playerLike.classList.toggle('is-liked', liked);
     els.playerLike.disabled = !currentId;
@@ -2146,6 +2453,7 @@ function updatePlaybackClasses() {
     const use = els.immersiveLike.querySelector('use');
     if (use) use.setAttribute('href', `#i-${liked ? 'heart-fill' : 'heart'}`);
   }
+  qsa('.media-card.is-playing .media-card__play use, .quick-card.is-playing .quick-card__play use').forEach((u) => u.setAttribute('href', `#i-${state.player.playing ? 'pause' : 'play'}`));
 }
 
 function updatePlayerUI() {
@@ -2207,6 +2515,7 @@ function updatePlayerUI() {
 
   if (els.immersive && !els.immersive.hidden) updateImmersive();
   updatePlaybackClasses();
+  resetProgressDomCache();
 
   if (track) document.title = `${track.title} · ${track.artist} — Davusic`;
   else document.title = viewTitle();
@@ -2244,6 +2553,7 @@ async function startCurrent(options = {}) {
   state.player.position = options.restore ? restoreSeek : 0;
   state.player.duration = track.duration || 0;
   state.player.endedAt = 0;
+  queuedNextPair = '';
   state.player.statusLabel = track.source === 'stream' ? 'Conectando…' : 'Cargando…';
   updatePlayerUI();
   renderContext();
@@ -2608,32 +2918,114 @@ async function previousTrack() {
   }
 }
 
-/* Mientras suena una canción se deja lista la siguiente de la cola (búsqueda
-   y audio en caché), para que el salto entre pistas en streaming sea inmediato. */
-let prefetchedId = '';
-function prefetchUpcoming() {
-  if (!IS_TAURI || MOBILE_PREVIEW) return;
-  const p = state.player;
-  if (!p.queue.length || p.repeat === 'one') return;
-  let index = p.index + 1;
-  if (index >= p.queue.length) {
-    if (p.repeat !== 'all') return;
-    index = 0;
+/* Mientras suena una canción preparamos las 2 siguientes (stream y letra) y
+   encolamos la inmediata en el motor nativo para reproducción gapless o crossfade. */
+const prefetchedIds = new Set();
+let queuedNextPair = '';
+
+function clearBackendNextQueue() {
+  queuedNextPair = '';
+  if (IS_TAURI && !MOBILE_PREVIEW) {
+    inv('clear_next_track').catch(() => {});
   }
-  const track = trackFromId(p.queue[index]);
-  if (!track || track.source !== 'stream' || track.id === p.trackId || track.id === prefetchedId) return;
-  prefetchedId = track.id;
-  inv('prefetch_track', { request: playbackRequest(track) }).then((result) => {
-    if (!result?.uri || track.uri === result.uri) return;
-    track.uri = result.uri;
+}
+
+function upcomingTrackIndices(count = 2) {
+  const p = state.player;
+  if (!p.queue.length || p.repeat === 'one') return [];
+  const indices = [];
+  for (let step = 1; step <= count; step += 1) {
+    let idx = p.index + step;
+    if (idx >= p.queue.length) {
+      if (p.repeat !== 'all') break;
+      idx %= p.queue.length;
+    }
+    if (!indices.includes(idx) && p.queue[idx] && p.queue[idx] !== p.trackId) {
+      indices.push(idx);
+    }
+  }
+  return indices;
+}
+
+function rememberPrefetchedId(trackId) {
+  prefetchedIds.add(trackId);
+  if (prefetchedIds.size > 28) {
+    const oldest = prefetchedIds.values().next().value;
+    if (oldest !== undefined) prefetchedIds.delete(oldest);
+  }
+}
+
+function prefetchOneStream(track) {
+  if (!track || track.source !== 'stream' || prefetchedIds.has(track.id)) return Promise.resolve();
+  rememberPrefetchedId(track.id);
+  return inv('prefetch_track', { request: playbackRequest(track) }).then((result) => {
+    if (!result) return;
+    let changed = false;
+    if (result.uri && track.uri !== result.uri) {
+      track.uri = result.uri;
+      changed = true;
+    }
+    if (result.cover && !track.cover) {
+      track.cover = result.cover;
+      changed = true;
+    }
+    if (!changed) return;
     const stored = (state.stream.tracks || []).find((item) => item.id === track.id);
     if (stored) {
-      stored.uri = result.uri;
+      if (result.uri) stored.uri = result.uri;
+      if (result.cover && !stored.cover) stored.cover = result.cover;
       persistStreams();
     }
   }).catch(() => {
-    if (prefetchedId === track.id) prefetchedId = '';
+    prefetchedIds.delete(track.id);
   });
+}
+
+function prefetchUpcoming() {
+  const p = state.player;
+  const indices = upcomingTrackIndices(2);
+  if (!indices.length) return;
+  const nextTracks = indices.map((idx) => trackFromId(p.queue[idx])).filter(Boolean);
+  if (!nextTracks.length) return;
+
+  const next1 = nextTracks[0];
+  ensureLyrics(next1, { render: false }).catch(() => {});
+
+  if (!IS_TAURI || MOBILE_PREVIEW) return;
+  const cur = currentTrack();
+  if (p.playing && cur && cur.source !== 'demo' && next1.source !== 'demo') {
+    const pairKey = `${cur.id}->${next1.id}`;
+    if (queuedNextPair !== pairKey) {
+      queuedNextPair = pairKey;
+      rememberPrefetchedId(next1.id);
+      inv('queue_next_track', { request: playbackRequest(next1) }).then((result) => {
+        if (result?.cancelled) {
+          if (queuedNextPair === pairKey) queuedNextPair = '';
+          return;
+        }
+        if (next1.source === 'stream' && (result?.uri || result?.cover)) {
+          let changed = false;
+          if (result.uri && next1.uri !== result.uri) { next1.uri = result.uri; changed = true; }
+          if (result.cover && !next1.cover) { next1.cover = result.cover; changed = true; }
+          if (changed) {
+            const stored = (state.stream.tracks || []).find((item) => item.id === next1.id);
+            if (stored) {
+              if (result.uri) stored.uri = result.uri;
+              if (result.cover && !stored.cover) stored.cover = result.cover;
+              persistStreams();
+            }
+          }
+        }
+      }).catch(() => {
+        if (queuedNextPair === pairKey) queuedNextPair = '';
+        prefetchedIds.delete(next1.id);
+      });
+    }
+  } else {
+    prefetchOneStream(next1);
+  }
+
+  if (nextTracks[1]) prefetchOneStream(nextTracks[1]);
 }
 
 function handleTrackEnded() {
@@ -2648,14 +3040,38 @@ function handleTrackEnded() {
   nextTrack(false);
 }
 
+let hiddenPollCounter = 0;
+const progressDomCache = {
+  pctStr: '',
+  posText: '',
+  durText: '',
+  pctInt: -1,
+  playing: null,
+  loading: null,
+};
+
+function resetProgressDomCache() {
+  progressDomCache.pctStr = '';
+  progressDomCache.posText = '';
+  progressDomCache.durText = '';
+  progressDomCache.pctInt = -1;
+  progressDomCache.playing = null;
+  progressDomCache.loading = null;
+}
+
 function startPolling() {
-  let wasPlaying = false;
   const tick = async () => {
-    if (!state.player.trackId) return;
+    const p = state.player;
+    if (!p.trackId || (!p.playing && !p.loading)) return;
+    if (document.hidden && !p.loading) {
+      hiddenPollCounter = (hiddenPollCounter + 1) % 3;
+      if (hiddenPollCounter !== 0) return;
+    } else {
+      hiddenPollCounter = 0;
+    }
     try {
       const s = await engine.read();
       if (!s) return;
-      const p = state.player;
       if (Number(s.duration) > 0) p.duration = Number(s.duration);
       if (!state.ui.draggingProgress) p.position = Number(s.position) || 0;
       const nowPlaying = Boolean(s.playing);
@@ -2664,15 +3080,13 @@ function startPolling() {
         updatePlayerUI();
         if (state.prefs.contextTab === 'queue') refreshQueueStateLabel();
       }
-      if (IS_TAURI && s.ended) {
-        handleTrackEnded();
-      } else if (!IS_TAURI && s.ended) {
-        // El evento `ended` del navegador ya lo gestiona; este es el respaldo.
+      if (s.ended && !p.loading && (!s.track_id || s.track_id === p.trackId)) {
         handleTrackEnded();
       }
-      wasPlaying = nowPlaying;
-      updateProgressOnly();
-      if ((els.immersive && !els.immersive.hidden) || state.prefs.contextTab === 'lyrics') updateLyricsHighlight();
+      if (!document.hidden) {
+        updateProgressOnly();
+        if ((els.immersive && !els.immersive.hidden) || state.prefs.contextTab === 'lyrics') updateLyricsHighlight();
+      }
       if (nowPlaying) scheduleSessionSave();
     } catch (_) {}
   };
@@ -2682,25 +3096,54 @@ function startPolling() {
 function updateProgressOnly() {
   const p = state.player;
   const pct = p.duration > 0 ? clamp((p.position / p.duration) * 100, 0, 100) : 0;
-  if (els.progressFill) els.progressFill.style.width = `${pct}%`;
-  if (els.currentTime) els.currentTime.textContent = fmtTime(p.position);
-  if (els.totalTime) els.totalTime.textContent = fmtTime(p.duration);
-  if (els.progress) {
-    els.progress.setAttribute('aria-valuenow', String(Math.round(pct)));
-    els.progress.setAttribute('aria-valuetext', `${fmtTime(p.position)} de ${fmtTime(p.duration)}`);
+  const pctStr = `${pct.toFixed(2)}%`;
+  const pctInt = Math.round(pct);
+  const posText = fmtTime(p.position);
+  const durText = fmtTime(p.duration);
+  const posChanged = progressDomCache.posText !== posText;
+  const durChanged = progressDomCache.durText !== durText;
+  const pctIntChanged = progressDomCache.pctInt !== pctInt;
+
+  if (progressDomCache.pctStr !== pctStr) {
+    progressDomCache.pctStr = pctStr;
+    if (els.progressFill) els.progressFill.style.width = pctStr;
+    if (els.immersive && !els.immersive.hidden && els.immersiveProgressFill) {
+      els.immersiveProgressFill.style.width = pctStr;
+    }
   }
-  if (els.playerbar) {
+  if (posChanged) {
+    progressDomCache.posText = posText;
+    if (els.currentTime) els.currentTime.textContent = posText;
+    if (els.immersive && !els.immersive.hidden && els.immersiveCurrent) {
+      els.immersiveCurrent.textContent = posText;
+    }
+  }
+  if (durChanged) {
+    progressDomCache.durText = durText;
+    if (els.totalTime) els.totalTime.textContent = durText;
+    if (els.immersive && !els.immersive.hidden && els.immersiveTotal) {
+      els.immersiveTotal.textContent = durText;
+    }
+  }
+  if (els.progress) {
+    if (pctIntChanged) {
+      progressDomCache.pctInt = pctInt;
+      els.progress.setAttribute('aria-valuenow', String(pctInt));
+    }
+    if (posChanged || durChanged) {
+      els.progress.setAttribute('aria-valuetext', `${posText} de ${durText}`);
+    }
+  }
+  if (els.playerbar && progressDomCache.playing !== p.playing) {
+    progressDomCache.playing = p.playing;
     els.playerbar.classList.toggle('is-playing', p.playing);
+    const use = qs('#playBtn use');
+    if (use) use.setAttribute('href', `#i-${p.playing ? 'pause' : 'play'}`);
+  }
+  if (els.playerbar && progressDomCache.loading !== p.loading) {
+    progressDomCache.loading = p.loading;
     els.playerbar.classList.toggle('is-loading', p.loading);
   }
-  if (els.immersive && !els.immersive.hidden) {
-    if (els.immersiveProgressFill) els.immersiveProgressFill.style.width = `${pct}%`;
-    if (els.immersiveCurrent) els.immersiveCurrent.textContent = fmtTime(p.position);
-    if (els.immersiveTotal) els.immersiveTotal.textContent = fmtTime(p.duration);
-  }
-  const use = qs('#playBtn use');
-  if (use) use.setAttribute('href', `#i-${p.playing ? 'pause' : 'play'}`);
-  qsa('.media-card.is-playing .media-card__play use, .quick-card.is-playing .quick-card__play use').forEach((u) => u.setAttribute('href', `#i-${p.playing ? 'pause' : 'play'}`));
 }
 
 /* ---------- me gusta, cola ---------- */
@@ -2713,11 +3156,10 @@ function isLikedCollectionName(name) {
 }
 
 function addIdsToLikes(ids) {
-  const set = new Set(state.likes);
   let added = 0;
   (ids || []).forEach((id) => {
-    if (!id || set.has(id)) return;
-    set.add(id);
+    if (!id || state.likesSet.has(id)) return;
+    state.likesSet.add(id);
     state.likes.push(id);
     added += 1;
   });
@@ -2735,8 +3177,13 @@ function absorbImportedLikes() {
 function toggleLike(trackId) {
   if (!trackId || !trackFromId(trackId)) return;
   const i = state.likes.indexOf(trackId);
-  if (i >= 0) state.likes.splice(i, 1);
-  else state.likes.unshift(trackId);
+  if (i >= 0) {
+    state.likes.splice(i, 1);
+    state.likesSet.delete(trackId);
+  } else {
+    state.likes.unshift(trackId);
+    state.likesSet.add(trackId);
+  }
   writeStore(STORE.likes, state.likes);
   state.recs = null;
   updateLikedCount();
@@ -2744,8 +3191,8 @@ function toggleLike(trackId) {
   updatePlayerUI();
   if (state.view.name === 'liked' || state.view.name === 'foryou') renderView();
   else {
+    const active = state.likesSet.has(trackId);
     qsa(`[data-like="${CSS.escape(trackId)}"]`).forEach((btn) => {
-      const active = state.likes.includes(trackId);
       btn.classList.toggle('is-liked', active);
       const use = btn.querySelector('use');
       if (use) use.setAttribute('href', `#i-${active ? 'heart-fill' : 'heart'}`);
@@ -2783,6 +3230,8 @@ async function playNext(trackId) {
     else p.unshuffled.push(trackId);
   }
   renderContext();
+  clearBackendNextQueue();
+  if (p.playing) prefetchUpcoming();
   toast(`<strong>${esc(track.title)}</strong> suena a continuación.`, 'next');
 }
 
@@ -2799,9 +3248,11 @@ async function addToQueue(trackId) {
     renderContext();
     return;
   }
+  const wasAtEnd = p.index >= p.queue.length - 1;
   p.queue.push(trackId);
   if (p.unshuffled) p.unshuffled.push(trackId);
   renderContext();
+  if (wasAtEnd && p.playing) prefetchUpcoming();
   toast(`<strong>${esc(track.title)}</strong> añadida a la cola.`, 'queue');
 }
 
@@ -2850,6 +3301,8 @@ async function setShuffle(value) {
   savePrefs();
   updatePlayerUI();
   renderContext();
+  clearBackendNextQueue();
+  if (p.playing) prefetchUpcoming();
   scheduleSessionSave();
   toast(next ? 'Aleatorio activado.' : 'Aleatorio desactivado.', 'shuffle');
 }
@@ -2859,6 +3312,8 @@ function cycleRepeat() {
   state.player.repeat = order[(order.indexOf(state.player.repeat) + 1) % order.length];
   savePrefs();
   updatePlayerUI();
+  clearBackendNextQueue();
+  if (state.player.playing) prefetchUpcoming();
   scheduleSessionSave();
   toast(state.player.repeat === 'off' ? 'Repetición desactivada.' : state.player.repeat === 'all' ? 'Repetir toda la cola.' : 'Repetir esta canción.', 'repeat');
 }
@@ -2931,6 +3386,7 @@ function renderQueuePanel() {
   }
   const accent = track?.accent || '#ffa094';
   const stateLabel = p.playing ? 'Sonando ahora' : p.loading ? 'Cargando' : 'En pausa';
+  const liked = track ? state.likesSet.has(track.id) : false;
   const now = track ? `<div class="now-panel ${p.playing ? 'is-playing' : ''}" style="--now-accent:${hex(accent)}">
     <div class="now-panel__top">
       <div class="now-panel__state">
@@ -2938,7 +3394,7 @@ function renderQueuePanel() {
         <span>${stateLabel}</span>
       </div>
       <div class="now-panel__more">
-        <button class="icon-btn icon-btn--small ${state.likes.includes(track.id) ? 'is-liked' : ''}" data-like="${esc(track.id)}" aria-label="Me gusta">${icon(state.likes.includes(track.id) ? 'heart-fill' : 'heart')}</button>
+        <button class="icon-btn icon-btn--small ${liked ? 'is-liked' : ''}" data-like="${esc(track.id)}" aria-label="Me gusta">${icon(liked ? 'heart-fill' : 'heart')}</button>
         <button class="icon-btn icon-btn--small" data-add-track="${esc(track.id)}" aria-label="Añadir a playlist">${icon('plus')}</button>
       </div>
     </div>
@@ -2956,7 +3412,7 @@ function renderQueuePanel() {
       <div class="now-panel__album"><button data-open="album:${esc(albumForTrack(track)?.id || '')}">${esc(track.album)}</button>${track.year ? ` · ${track.year}` : ''}</div>
     </div>
     <div class="now-panel__actions">
-      <button class="icon-btn ${state.likes.includes(track.id) ? 'is-liked' : ''}" data-like="${esc(track.id)}" aria-label="Me gusta">${icon(state.likes.includes(track.id) ? 'heart-fill' : 'heart')}</button>
+      <button class="icon-btn ${liked ? 'is-liked' : ''}" data-like="${esc(track.id)}" aria-label="Me gusta">${icon(liked ? 'heart-fill' : 'heart')}</button>
       <button class="icon-btn" data-add-track="${esc(track.id)}" aria-label="Añadir a playlist">${icon('plus')}</button>
       <span class="spacer"></span>
       <span class="now-panel__source">${icon(track.source === 'stream' ? 'youtube' : 'shield')} ${sourceLabel(track)}</span>
@@ -2964,20 +3420,25 @@ function renderQueuePanel() {
     <div class="now-panel__tabs-note"></div>
   </div>` : '';
 
+  const queueLimit = Math.min(upcoming.length, state.ui.listWindow['queue-panel'] || 60);
+  const visibleUpcoming = upcoming.slice(0, queueLimit);
+  const queueMore = queueLimit < upcoming.length
+    ? `<div class="list-more"><button class="btn btn--soft" data-list-more="queue-panel" data-list-total="${upcoming.length}" data-list-step="80">Mostrar más (${visibleUpcoming.length} de ${upcoming.length})</button></div>`
+    : '';
   const next = upcoming.length ? `
     <div class="now-panel__section-label"><span>A continuación</span><span>${plural(upcoming.length, 'canción', 'canciones')}</span></div>
-    ${upcoming.map((tid, i) => {
+    ${visibleUpcoming.map((tid, i) => {
       const t = trackFromId(tid);
       if (!t) return '';
       const idx = p.index + 1 + i;
       return `<div class="queue-item ${isQueueCurrent(idx) ? 'is-current' : ''}" data-queue-index="${idx}" draggable="true" tabindex="0">
         <span class="queue-item__index">${i + 1}</span>
-        <span class="queue-item__art"><img src="${esc(coverSrc(t))}" alt=""></span>
+        <span class="queue-item__art"><img src="${esc(coverSrc(t, '', true))}" alt="" loading="lazy" decoding="async"></span>
         <span class="queue-item__copy"><strong>${esc(t.title)}</strong><span>${esc(t.artist)} · ${esc(t.album)}</span></span>
         <span class="queue-item__end">${fmtTime(t.duration)}</span>
         <span class="queue-item__drag">${icon('list')}</span>
       </div>`;
-    }).join('')}
+    }).join('')}${queueMore}
     <div class="queue-hint">Arrastra para reordenar. <kbd>Q</kbd> abre esta cola; <kbd>Espacio</kbd> pausa sin perder el hilo.</div>`
     : `<div class="now-panel__section-label"><span>A continuación</span><span>Sin más</span></div>
       <div class="inline-empty">No hay nada más en la cola. Cuando termine, el silencio es tuyo.<br><br><button class="btn btn--soft" data-open="library">${icon('library')} Elegir más música</button></div>`;
@@ -3013,6 +3474,19 @@ function lyricMarkup(track, cls = '') {
 }
 
 function persistLyrics() {
+  const store = state.ui.lyrics.byId || {};
+  const entries = Object.entries(store);
+  if (entries.length > 160) {
+    entries.sort((a, b) => {
+      const aHas = a[1]?.lines?.length ? 1 : 0;
+      const bHas = b[1]?.lines?.length ? 1 : 0;
+      if (aHas !== bHas) return bHas - aHas;
+      return (Number(b[1]?.at) || 0) - (Number(a[1]?.at) || 0);
+    });
+    const pruned = {};
+    entries.slice(0, 160).forEach(([k, v]) => { pruned[k] = v; });
+    state.ui.lyrics.byId = pruned;
+  }
   writeStore(STORE.lyrics, state.ui.lyrics.byId || {});
 }
 
@@ -3030,14 +3504,6 @@ function applyLyricsToTrack(track, result) {
     at: Date.now(),
   };
   persistLyrics();
-  if (track.source === 'stream') {
-    const stored = (state.stream.tracks || []).find((item) => item.id === track.id);
-    if (stored) {
-      stored.lyrics = track.lyrics;
-      stored.lyricsSynced = track.lyricsSynced;
-      persistStreams();
-    }
-  }
 }
 
 async function ensureLyrics(track, options = {}) {
@@ -3143,13 +3609,7 @@ function updateLyricsHighlight(force = false) {
     if ((Number(track.lyrics[i].t) || 0) <= state.player.position + 0.15) active = i;
     else break;
   }
-  if (!force && active === state.ui.lastLyricLine) {
-    qsa('.lyrics-line').forEach((el, i) => {
-      el.classList.toggle('is-active', i === active);
-      el.classList.toggle('is-passed', i < active);
-    });
-    return;
-  }
+  if (!force && active === state.ui.lastLyricLine) return;
   state.ui.lastLyricLine = active;
   qsa('.lyrics-line').forEach((el, i) => {
     el.classList.toggle('is-active', i === active);
@@ -3464,10 +3924,21 @@ function closePlaylistModal() {
   state.ui.pendingPlaylistTrack = null;
 }
 
+let playlistsSaveTimer = 0;
 function persistPlaylists() {
   state.recs = null;
-  if (!IS_TAURI) writeStore(STORE.playlists, state.userPlaylists);
-  persistCatalog();
+  if (!IS_TAURI) {
+    writeStore(STORE.playlists, state.userPlaylists);
+    return;
+  }
+  window.clearTimeout(playlistsSaveTimer);
+  playlistsSaveTimer = window.setTimeout(() => {
+    inv('save_user_playlists', {
+      playlists: state.userPlaylists || [],
+    }).catch((error) => {
+      toast(`No se pudieron guardar las playlists. ${esc(error?.message || error || '')}`, 'bell', 5200);
+    });
+  }, 120);
 }
 
 let catalogSaveTimer = 0;
@@ -3613,10 +4084,16 @@ function handleProfileInput(event) {
   const target = event.target;
   if (!(target instanceof Element)) return;
   if (target.id === 'profileNameInput') {
-    state.profile.name = String(target.value || '').slice(0, 32) || 'Davo';
+    state.profile.name = String(target.value || '').slice(0, 32);
+    state.profile.customized = true;
     persistProfile();
   } else if (target.id === 'profileHandleInput') {
-    state.profile.handle = String(target.value || '').replace(/^@/, '').slice(0, 24);
+    state.profile.handle = String(target.value || '').slice(0, 32);
+    state.profile.customized = true;
+    persistProfile();
+  } else if (target.id === 'profileAvatarCharInput') {
+    state.profile.avatarChar = [...String(target.value || '').trim()].slice(0, 2).join('');
+    state.profile.customized = true;
     persistProfile();
   }
 }
@@ -3626,47 +4103,72 @@ function persistProfile() {
   updateProfileChrome();
 }
 
+function profileInitial(profile) {
+  const custom = [...String(profile?.avatarChar || '').trim()].slice(0, 2).join('');
+  if (custom) return custom;
+  const first = [...String(profile?.name || '').trim()][0];
+  return first ? first.toUpperCase() : '♪';
+}
+
+function applyAvatarContent(el, profile, initial) {
+  if (!el) return;
+  if (profile.avatar) {
+    el.innerHTML = `<img class="profile__avatar-img" src="${esc(profile.avatar)}" alt="">`;
+  } else {
+    el.textContent = initial;
+  }
+}
+
 function updateProfileChrome() {
   const profile = state.profile || DEFAULT_PROFILE;
-  const name = profile.name || 'Davo';
-  const handle = profile.handle ? (String(profile.handle).startsWith('@') ? profile.handle : `@${profile.handle}`) : '@davito_03';
-  const initial = (name.trim()[0] || 'D').toUpperCase();
+  const rawName = String(profile.name || '').trim();
+  const name = rawName || 'Mi perfil';
+  const handle = String(profile.handle || '').trim();
+  const initial = profileInitial(profile);
   const avatar = qs('#profileAvatar');
+  const topAvatar = qs('#profileTopBtn');
   const nameEl = qs('#profileName');
   const handleEl = qs('#profileHandle');
   if (nameEl) nameEl.textContent = name;
-  if (handleEl) handleEl.textContent = handle;
-  if (avatar) {
-    if (profile.avatar) {
-      avatar.innerHTML = `<img class="profile__avatar-img" src="${esc(profile.avatar)}" alt="">`;
-    } else {
-      avatar.textContent = initial;
-    }
+  if (handleEl) {
+    handleEl.textContent = handle;
+    handleEl.hidden = !handle;
   }
+  applyAvatarContent(avatar, profile, initial);
+  applyAvatarContent(topAvatar, profile, initial);
 }
 
 function renderProfileSettings() {
   const profile = state.profile || DEFAULT_PROFILE;
-  const handle = String(profile.handle || '').replace(/^@/, '');
+  const initial = profileInitial(profile);
   const preview = profile.avatar
     ? `<img class="profile__avatar-img" src="${esc(profile.avatar)}" alt="">`
-    : esc((profile.name || 'D')[0] || 'D').toUpperCase();
+    : esc(initial);
   return `<div class="settings-group">
     <div class="settings-group__title">${icon('mic')} Perfil local</div>
     <div class="settings-row">
-      <div class="settings-row__copy"><strong>Cómo te ves aquí</strong><span>Solo en este equipo. Nada se sube a ninguna nube.</span></div>
+      <div class="settings-row__copy"><strong>Personaliza tu perfil libremente</strong><span>Pon el nombre, subtítulo, emoji o foto que quieras, o déjalo vacío. Todo se guarda en este equipo.</span></div>
     </div>
     <div class="settings-row">
       <span class="avatar" style="width:52px;height:52px;font-size:18px">${preview}</span>
       <div class="settings-row__copy" style="flex:1">
-        <label class="field" style="margin:0"><span>Nombre</span><input id="profileNameInput" value="${esc(profile.name || '')}" maxlength="32" placeholder="Davo"></label>
+        <label class="field" style="margin:0"><span>Nombre o apodo</span><input id="profileNameInput" value="${esc(profile.name || '')}" maxlength="32" placeholder="Elige el nombre que quieras"></label>
       </div>
     </div>
     <div class="settings-row">
       <div class="settings-row__copy" style="flex:1">
-        <label class="field" style="margin:0"><span>Usuario</span><input id="profileHandleInput" value="${esc(handle)}" maxlength="24" placeholder="davito_03"></label>
+        <label class="field" style="margin:0"><span>Subtítulo, @usuario o estado</span><input id="profileHandleInput" value="${esc(profile.handle || '')}" maxlength="32" placeholder="Ej. @mi_nick, Lo-fi, Modo estudio…"></label>
       </div>
-      <button class="btn btn--soft" data-profile-avatar>${icon('image')} Foto</button>
+      <div class="settings-row__copy" style="width:92px;flex:0 0 auto">
+        <label class="field" style="margin:0"><span>Inicial / emoji</span><input id="profileAvatarCharInput" value="${esc(profile.avatarChar || '')}" maxlength="2" placeholder="Auto" style="text-align:center"></label>
+      </div>
+    </div>
+    <div class="settings-row">
+      <div class="settings-row__copy"><strong>Foto de perfil</strong><span>Imagen local recortada para la barra lateral y superior.</span></div>
+      <div class="settings-row__control settings-row__control--actions">
+        <button class="btn btn--soft" data-profile-avatar>${icon('image')} ${profile.avatar ? 'Cambiar foto' : 'Elegir foto'}</button>
+        ${profile.avatar ? `<button class="btn btn--ghost" data-profile-avatar-clear>${icon('trash')} Quitar</button>` : ''}
+      </div>
     </div>
   </div>`;
 }
@@ -3763,6 +4265,190 @@ function folderName(folder) {
   return folder.name || String(folder.path || '').split('/').filter(Boolean).pop() || folder.path;
 }
 
+const EQ_BAND_LABELS = ['60 Hz', '230 Hz', '910 Hz', '3.6 kHz', '12 kHz'];
+const EQ_PRESETS = [
+  { id: 'flat', name: 'Plano', bands: [0, 0, 0, 0, 0] },
+  { id: 'bass', name: 'Graves', bands: [4.5, 3, 0, 0.5, 1] },
+  { id: 'vocal', name: 'Vocal', bands: [-1.5, 0.5, 3.5, 3, 1] },
+  { id: 'bright', name: 'Brillante', bands: [0, 0, 1, 3.5, 4.5] },
+  { id: 'night', name: 'Nocturno', bands: [2.5, 1.5, 0, 1.5, -1.5] },
+];
+
+function matchingEqPreset(bands) {
+  const arr = Array.isArray(bands) ? bands : [0, 0, 0, 0, 0];
+  const hit = EQ_PRESETS.find((preset) => preset.bands.every((val, i) => Math.abs(val - (Number(arr[i]) || 0)) < 0.05));
+  return hit ? hit.id : '';
+}
+
+function formatEqDb(value) {
+  const num = Number(value) || 0;
+  return `${num > 0 ? '+' : ''}${num.toFixed(1)} dB`;
+}
+
+let audioSaveTimer = 0;
+function scheduleAudioSettingsSave() {
+  if (!IS_TAURI) return;
+  window.clearTimeout(audioSaveTimer);
+  audioSaveTimer = window.setTimeout(async () => {
+    try {
+      const result = await inv('set_audio_settings', { settings: state.ui.audio.settings });
+      if (result?.settings) state.ui.audio.settings = result.settings;
+      if (result && 'active_device' in result) state.ui.audio.activeDevice = result.active_device || '';
+    } catch (error) {
+      toast(`No se pudo aplicar el ajuste de audio. ${esc(error?.message || error || '')}`, 'bell', 4500);
+    }
+  }, 90);
+}
+
+async function ensureAudioSettingsLoaded() {
+  if (!IS_TAURI || state.ui.audio.loading) return;
+  state.ui.audio.loading = true;
+  try {
+    const [settings, devices, snap] = await Promise.all([
+      inv('get_audio_settings').catch(() => null),
+      inv('list_audio_devices').catch(() => []),
+      inv('get_player_state').catch(() => null),
+    ]);
+    if (settings) state.ui.audio.settings = settings;
+    if (Array.isArray(devices)) state.ui.audio.devices = devices;
+    if (snap?.active_device) state.ui.audio.activeDevice = snap.active_device;
+    state.ui.audio.loaded = true;
+    if (els.settingsSheet && !els.settingsSheet.hidden) {
+      const scroll = els.settingsBody?.scrollTop || 0;
+      renderSettings();
+      if (els.settingsBody) els.settingsBody.scrollTop = scroll;
+    }
+  } finally {
+    state.ui.audio.loading = false;
+  }
+}
+
+function handleAudioSettingsEvent(event) {
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  const audio = state.ui.audio;
+  const s = audio.settings;
+
+  if (target.matches('[data-audio-device]') && event.type === 'change') {
+    s.audio_device = target.value ? String(target.value) : null;
+    scheduleAudioSettingsSave();
+    toast(s.audio_device ? `Salida cambiada a <strong>${esc(s.audio_device)}</strong>.` : 'Salida de audio predeterminada.', 'volume', 3000);
+    return;
+  }
+
+  if (target.matches('[data-audio-rg]') && event.type === 'change') {
+    s.replay_gain = String(target.value || 'off');
+    scheduleAudioSettingsSave();
+    return;
+  }
+
+  if (target.matches('[data-audio-yt-codec]') && event.type === 'change') {
+    s.youtube_codec = String(target.value || 'auto');
+    scheduleAudioSettingsSave();
+    return;
+  }
+
+  if (target.matches('[data-audio-crossfade]')) {
+    const val = clamp(Number(target.value) || 0, 0, 8);
+    s.crossfade_secs = val;
+    const out = qs('[data-audio-crossfade-val]', els.settingsBody);
+    if (out) out.textContent = val > 0 ? `${val.toFixed(1)} s` : 'Gapless (0 s)';
+    scheduleAudioSettingsSave();
+    return;
+  }
+
+  if (target.matches('[data-eq-band]')) {
+    const idx = clamp(Number(target.dataset.eqBand) || 0, 0, 4);
+    const val = clamp(Number(target.value) || 0, -12, 12);
+    if (!Array.isArray(s.eq_bands)) s.eq_bands = [0, 0, 0, 0, 0];
+    s.eq_bands[idx] = val;
+    if (!s.eq_enabled && Math.abs(val) > 0.05) {
+      s.eq_enabled = true;
+      const toggle = qs('[data-eq-toggle]', els.settingsBody);
+      if (toggle) {
+        toggle.classList.add('is-on');
+        toggle.setAttribute('aria-checked', 'true');
+      }
+      qs('.eq-panel', els.settingsBody)?.classList.remove('is-disabled');
+    }
+    const dbEl = qs(`[data-eq-db="${idx}"]`, els.settingsBody);
+    if (dbEl) dbEl.textContent = formatEqDb(val);
+    const matched = matchingEqPreset(s.eq_bands);
+    qsa('[data-eq-preset]', els.settingsBody).forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.eqPreset === matched);
+    });
+    scheduleAudioSettingsSave();
+  }
+}
+
+function renderAudioEngineControls() {
+  if (!IS_TAURI || MOBILE_PREVIEW) return '';
+  const audio = state.ui.audio;
+  const s = audio.settings;
+  const devices = audio.devices || [];
+  const selectedDev = s.audio_device || '';
+  const deviceOptions = [
+    `<option value="" ${!selectedDev ? 'selected' : ''}>Predeterminada del sistema</option>`,
+    ...devices.map((dev) => `<option value="${esc(dev.name)}" ${selectedDev === dev.name ? 'selected' : ''}>${esc(dev.name)}${dev.is_default ? ' (sistema)' : ''}</option>`),
+  ];
+  if (selectedDev && !devices.some((d) => d.name === selectedDev)) {
+    deviceOptions.push(`<option value="${esc(selectedDev)}" selected>${esc(selectedDev)}</option>`);
+  }
+  const crossfade = Number(s.crossfade_secs) || 0;
+  const eqBands = Array.isArray(s.eq_bands) && s.eq_bands.length === 5 ? s.eq_bands : [0, 0, 0, 0, 0];
+  const presetId = matchingEqPreset(eqBands);
+  return `
+    <div class="settings-row">
+      <div class="settings-row__copy"><strong>Salida de audio</strong><span>${audio.activeDevice ? `Activa: ${esc(audio.activeDevice)}` : 'Cambia de tarjeta o auriculares sin reiniciar Davusic.'}</span></div>
+      <div class="settings-row__control"><select class="audio-select" data-audio-device aria-label="Salida de audio">${deviceOptions.join('')}</select></div>
+    </div>
+    <div class="settings-row">
+      <div class="settings-row__copy"><strong>Transición entre pistas</strong><span>0 s activa gapless nativo sin pausas; de 0.5 a 8 s funde suavemente.</span></div>
+      <div class="settings-row__control">
+        <div class="audio-range-wrap">
+          <input class="audio-range" type="range" min="0" max="8" step="0.5" value="${crossfade}" data-audio-crossfade aria-label="Crossfade">
+          <span class="audio-range-val" data-audio-crossfade-val>${crossfade > 0 ? `${crossfade.toFixed(1)} s` : 'Gapless'}</span>
+        </div>
+      </div>
+    </div>
+    <div class="settings-row">
+      <div class="settings-row__copy"><strong>Nivelación ReplayGain</strong><span>Iguala automáticamente el volumen entre álbumes o canciones locales con pico seguro.</span></div>
+      <div class="settings-row__control">
+        <select class="audio-select" data-audio-rg aria-label="ReplayGain">
+          <option value="off" ${s.replay_gain === 'off' ? 'selected' : ''}>Desactivado</option>
+          <option value="track" ${s.replay_gain === 'track' ? 'selected' : ''}>Por pista</option>
+          <option value="album" ${s.replay_gain === 'album' ? 'selected' : ''}>Por álbum</option>
+        </select>
+      </div>
+    </div>
+    <div class="settings-row">
+      <div class="settings-row__copy"><strong>Códec de streaming YouTube</strong><span>Elige entre compatibilidad AAC/M4A o eficiencia Opus cuando yt-dlp descargue audio.</span></div>
+      <div class="settings-row__control">
+        <select class="audio-select" data-audio-yt-codec aria-label="Códec YouTube">
+          <option value="auto" ${s.youtube_codec === 'auto' ? 'selected' : ''}>Automático (M4A → Opus)</option>
+          <option value="opus" ${s.youtube_codec === 'opus' ? 'selected' : ''}>Priorizar Opus / WebM</option>
+          <option value="m4a" ${s.youtube_codec === 'm4a' ? 'selected' : ''}>Priorizar M4A / AAC</option>
+        </select>
+      </div>
+    </div>
+    <div class="settings-row">
+      <div class="settings-row__copy"><strong>Ecualizador de 5 bandas</strong><span>Procesado nativo en tiempo real (${EQ_BAND_LABELS.join(' · ')}).</span></div>
+      <div class="settings-row__control"><button class="switch ${s.eq_enabled ? 'is-on' : ''}" data-eq-toggle role="switch" aria-checked="${s.eq_enabled ? 'true' : 'false'}" aria-label="Ecualizador"></button></div>
+    </div>
+    <div class="eq-panel ${s.eq_enabled ? '' : 'is-disabled'}">
+      <div class="eq-presets">
+        ${EQ_PRESETS.map((preset) => `<button type="button" class="eq-preset ${presetId === preset.id ? 'is-active' : ''}" data-eq-preset="${preset.id}">${esc(preset.name)}</button>`).join('')}
+      </div>
+      <div class="eq-bands">
+        ${EQ_BAND_LABELS.map((label, idx) => `<label class="eq-band">
+          <span class="eq-band__label">${label}</span>
+          <input class="eq-band__slider" type="range" min="-12" max="12" step="0.5" value="${Number(eqBands[idx]) || 0}" data-eq-band="${idx}" aria-label="${label}">
+          <span class="eq-band__db" data-eq-db="${idx}">${formatEqDb(eqBands[idx])}</span>
+        </label>`).join('')}
+      </div>
+    </div>`;
+}
+
 function renderSettings() {
   if (!els.settingsBody) return;
   const p = state.prefs;
@@ -3782,6 +4468,7 @@ function renderSettings() {
     : `<div class="inline-empty">Todavía no hay carpetas. Añade una para que Davusic lea tus archivos.</div>`;
 
   const isReduced = p.motion === 'reduced';
+  const isEco = p.performance === 'eco';
   els.settingsBody.innerHTML = `<div class="settings-group">
     <div class="settings-group__title">${icon('sun')} Apariencia</div>
     <div class="theme-grid">${themeButtons}</div>
@@ -3792,6 +4479,10 @@ function renderSettings() {
     <div class="settings-row">
       <div class="settings-row__copy"><strong>Animaciones</strong><span>Desactívalas si prefieres una interfaz completamente quieta.</span></div>
       <div class="settings-row__control"><button class="switch ${isReduced ? '' : 'is-on'}" data-motion-toggle role="switch" aria-checked="${isReduced ? 'false' : 'true'}" aria-label="Animaciones"></button></div>
+    </div>
+    <div class="settings-row">
+      <div class="settings-row__copy"><strong>Modo ligero GPU/RAM</strong><span>Desactiva desenfoques, brillos y efectos costosos para ahorrar memoria y batería.</span></div>
+      <div class="settings-row__control"><button class="switch ${isEco ? 'is-on' : ''}" data-perf-toggle role="switch" aria-checked="${isEco ? 'true' : 'false'}" aria-label="Modo ligero GPU/RAM"></button></div>
     </div>
     ${renderFontSettings()}
   </div>
@@ -3818,6 +4509,7 @@ function renderSettings() {
       <div class="settings-row__copy"><strong>Reproductor inmersivo</strong><span>Carátula grande, letra sincronizada y controles sin distracciones.</span></div>
       <div class="settings-row__control"><button class="link-btn" data-settings-open-immersive>Probar ${icon('arrow-right')}</button></div>
     </div>
+    ${renderAudioEngineControls()}
   </div>
 
   <div class="settings-group">
@@ -3891,8 +4583,8 @@ function renderSettings() {
         <strong>Davusic</strong>
         <span>v0.1.2</span>
       </div>
-      <p>Reproductor local-first al estilo de davito.dev. Hecho para Niri y CachyOS, sin nube propia y sin ruido.</p>
-      <div class="privacy-line">${icon('check')}<span>Hecho con Rust, Tauri y demasiado cariño</span></div>
+      <p>Reproductor local-first pensado para tu escritorio, sin nube propia y sin ruido.</p>
+      <div class="privacy-line">${icon('check')}<span>Hecho con Rust, Tauri y cariño por la música</span></div>
     </div>
   </div>`;
 }
@@ -3909,6 +4601,7 @@ function openSettings() {
   window.setTimeout(() => qs('[data-close-sheet]', els.settingsSheet)?.focus(), 30);
   ensureWallpaperThemes();
   ensureSpotifyStatus();
+  ensureAudioSettingsLoaded();
 }
 
 function closeSheets() {
@@ -4135,6 +4828,7 @@ function handleLibraryResult(result) {
   if (!result) return false;
   const library = result.library || result;
   if (!library || !Array.isArray(library.tracks)) return false;
+  state.ui.localLoaded = true;
   setLocalLibrary(library);
   renderSidebar();
   closeMenus();
@@ -4238,8 +4932,9 @@ async function handleDroppedPaths(paths) {
   closeSheets();
   const playlistPath = paths.find((raw) => /\.(zip|csv|tsv|json|m3u8?|txt)$/i.test(String(raw)));
   if (playlistPath) {
-    openImportModal('file');
-    await importPlaylistPath(String(playlistPath));
+    const stayInExportify = state.import.tab === 'exportify' && /\.(zip|csv)$/i.test(String(playlistPath));
+    openImportModal(stayInExportify ? 'exportify' : 'file');
+    await importPlaylistPath(String(playlistPath), stayInExportify ? 'exportify' : 'file');
     return;
   }
   showScan('Añadiendo música arrastrada…', 5);
@@ -4287,10 +4982,20 @@ async function handleSettingsClick(event) {
     const dataUrl = await pickImageDataUrl();
     if (dataUrl) {
       state.profile.avatar = dataUrl;
+      state.profile.customized = true;
       persistProfile();
       renderSettings();
       toast('Foto de perfil actualizada. Solo en este equipo.', 'image');
     }
+    return;
+  }
+
+  if (target.closest('[data-profile-avatar-clear]')) {
+    state.profile.avatar = '';
+    state.profile.customized = true;
+    persistProfile();
+    renderSettings();
+    toast('Foto de perfil quitada.', 'trash');
     return;
   }
 
@@ -4352,9 +5057,41 @@ async function handleSettingsClick(event) {
     return;
   }
 
+  if (target.closest('[data-perf-toggle]')) {
+    state.prefs.performance = state.prefs.performance === 'eco' ? 'gpu' : 'eco';
+    applyPrefs();
+    savePrefs();
+    renderSettings();
+    return;
+  }
+
   const removeBtn = target.closest('[data-settings-remove-folder]');
   if (removeBtn) {
     await removeMusicFolder(removeBtn.dataset.settingsRemoveFolder || '');
+    return;
+  }
+
+  if (target.closest('[data-eq-toggle]')) {
+    const audio = state.ui.audio;
+    audio.settings.eq_enabled = !audio.settings.eq_enabled;
+    scheduleAudioSettingsSave();
+    const scroll = els.settingsBody?.scrollTop || 0;
+    renderSettings();
+    if (els.settingsBody) els.settingsBody.scrollTop = scroll;
+    return;
+  }
+
+  const eqPresetBtn = target.closest('[data-eq-preset]');
+  if (eqPresetBtn) {
+    const preset = EQ_PRESETS.find((item) => item.id === eqPresetBtn.dataset.eqPreset);
+    if (preset) {
+      state.ui.audio.settings.eq_bands = preset.bands.slice();
+      state.ui.audio.settings.eq_enabled = preset.id !== 'flat' || state.ui.audio.settings.eq_enabled;
+      scheduleAudioSettingsSave();
+      const scroll = els.settingsBody?.scrollTop || 0;
+      renderSettings();
+      if (els.settingsBody) els.settingsBody.scrollTop = scroll;
+    }
     return;
   }
 
@@ -4362,7 +5099,7 @@ async function handleSettingsClick(event) {
   if (target.closest('[data-settings-rescan]')) { await rescanLibrary(); return; }
   if (target.closest('[data-settings-shortcuts]')) { closeSheets(); openShortcuts(); return; }
   if (target.closest('[data-settings-open-immersive]')) { closeSheets(); openImmersive(); return; }
-  if (target.closest('[data-settings-exportify-open]')) { await openExternalUrl('https://exportify.net/'); return; }
+  if (target.closest('[data-settings-exportify-open]')) { closeSheets(); openExportifyGuided(); return; }
   if (target.closest('[data-settings-exportify-import]')) {
     closeSheets();
     openImportModal('exportify');
@@ -4400,6 +5137,7 @@ async function handleSettingsClick(event) {
     if (!state.likes.length) return;
     if (!window.confirm('¿Vaciar tu colección de Me gusta? Las canciones seguirán en la biblioteca.')) return;
     state.likes = [];
+    state.likesSet.clear();
     writeStore(STORE.likes, state.likes);
     state.recs = null;
     updateLikedCount();
@@ -4633,7 +5371,27 @@ function handleDocumentClick(event) {
   }
 
   if (target.closest('[data-close-import]')) { closeImportModal(); return; }
+  if (target.closest('[data-switch-exportify]')) {
+    if (state.import.step !== 'source') resetImportFlow();
+    switchImportTab('exportify');
+    return;
+  }
+  if (target.closest('[data-open-exportify-sync]')) {
+    if (state.import.step !== 'source' && state.import.step !== 'matching') resetImportFlow();
+    openImportModal('exportify');
+    return;
+  }
   if (target.closest('[data-exportify-open]')) { openExportifyGuided(); return; }
+  if (target.closest('[data-exportify-disarm]')) { disarmExportify(); return; }
+  if (target.closest('[data-exportify-refresh]')) {
+    exportifyScan.loaded = false;
+    updateExportifyDownloadsDom();
+    refreshExportifyDownloads();
+    return;
+  }
+  if (target.closest('[data-exportify-folder]')) { chooseExportifyFolder(); return; }
+  if (target.closest('[data-exportify-folder-reset]')) { resetExportifyFolder(); return; }
+  if (target.closest('[data-exportify-import-selected]')) { importSelectedExportifyFiles(); return; }
   const exportifyDownload = target.closest('[data-exportify-download]');
   if (exportifyDownload) { handleExportifyDownloadClick(exportifyDownload.dataset.exportifyDownload); return; }
   if (target.closest('[data-exportify-file]')) { importExportifyFile(); return; }
@@ -4641,6 +5399,15 @@ function handleDocumentClick(event) {
   const exportifyPlaylist = target.closest('[data-exportify-playlist]');
   if (exportifyPlaylist) {
     exportExportifyPlaylist(exportifyPlaylist.dataset.exportifyPlaylist);
+    return;
+  }
+  if (target.closest('[data-clear-playlist-filter]')) {
+    state.ui.playlistFilter = '';
+    const input = qs('[data-playlist-filter]', els.view);
+    if (input) input.value = '';
+    if (typeof updatePlaylistFilterView === 'function') updatePlaylistFilterView(input?.dataset?.playlistId);
+    else renderView();
+    input?.focus();
     return;
   }
   if (target === els.factoryResetModal || target.closest('[data-close-factory-reset]')) {
@@ -4668,12 +5435,24 @@ function handleDocumentClick(event) {
   if (target.closest('[data-import-select-all]')) { selectAllImportMatches(true); return; }
   if (target.closest('[data-import-select-none]')) { selectAllImportMatches(false); return; }
   if (target.closest('[data-import-toggle-playlists]')) { toggleImportPlaylists(); return; }
+  const syncModeBtn = target.closest('[data-import-sync-mode]');
+  if (syncModeBtn) {
+    state.import.syncMode = syncModeBtn.dataset.importSyncMode === 'replace' ? 'replace' : 'merge';
+    rerenderImportPreserveScroll();
+    return;
+  }
   if (target.closest('[data-import-new]')) { resetImportFlow(); return; }
   if (target.closest('[data-import-open-library]')) { closeImportModal(true); navigate('library'); return; }
+  if (target.closest('[data-import-open-liked]')) {
+    closeImportModal(true);
+    navigate('liked');
+    return;
+  }
   if (target.closest('[data-import-open-playlist]')) {
     const id = target.closest('[data-import-open-playlist]').dataset.importOpenPlaylist;
     closeImportModal(true);
-    if (id) navigate('playlist', { id });
+    if (id === 'liked') navigate('liked');
+    else if (id) navigate('playlist', { id });
     return;
   }
 
@@ -4795,8 +5574,11 @@ function handleDocumentClick(event) {
   if (listMore) {
     const key = listMore.dataset.listMore;
     const total = Number(listMore.dataset.listTotal) || 0;
-    state.ui.listWindow[key] = Math.min(total, (state.ui.listWindow[key] || 80) + 80);
-    renderView();
+    const step = Number(listMore.dataset.listStep) || 80;
+    const base = key === 'queue-panel' ? 60 : (key.startsWith('lib-') ? 24 : step);
+    state.ui.listWindow[key] = Math.min(total, (state.ui.listWindow[key] || base) + step);
+    if (key === 'queue-panel') renderContext();
+    else renderView();
     return;
   }
   const coverBtn = target.closest('[data-edit-playlist-cover]');
@@ -6010,18 +6792,44 @@ function renderSpotifySettings() {
   </div>`;
 }
 
+function spotifyExportifyBridgeMarkup() {
+  return `<div class="exportify-bridge">
+    <span class="exportify-bridge__copy">
+      <strong>¿Sin Premium o sin Client ID? Usa Exportify</strong>
+      <span>Saca todas tus playlists y Me gusta con tu cuenta normal de Spotify, sin configurar nada en Spotify Developer.</span>
+    </span>
+    <span class="exportify-bridge__actions">
+      <button type="button" class="btn btn--primary" data-switch-exportify>${icon('globe')} Usar Exportify</button>
+    </span>
+  </div>`;
+}
+
+function spotifyPlaylistAlreadyInLibrary(playlist) {
+  const pid = String(playlist?.id || '');
+  const pname = fold(playlist?.name || '');
+  return (state.userPlaylists || []).some((entry) => {
+    if (!entry || entry.source === 'demo') return false;
+    if (pid && entry.source_id && entry.source_id === pid) return true;
+    return pname && fold(entry.name) === pname;
+  });
+}
+
 function spotifyPlaylistRow(playlist) {
   const image = /^https:\/\//i.test(String(playlist?.image || '')) ? String(playlist.image) : '';
   const count = Math.max(0, Number(playlist?.trackCount) || 0);
+  const selected = (state.spotify.selectedPlaylists || []).includes(playlist.id);
+  const inLibrary = spotifyPlaylistAlreadyInLibrary(playlist);
   const tags = [];
   if (playlist.collaborative) tags.push('Colaborativa');
   if (playlist.public) tags.push('Pública');
   const action = `<button type="button" class="btn btn--soft spotify-row__action" data-spotify-import-playlist="${esc(playlist.id)}" data-spotify-playlist-name="${esc(playlist.name)}">${icon('plus')} Traer</button>`;
-  return `<div class="spotify-row">
+  return `<div class="spotify-row spotify-row--pick">
+    <input type="checkbox" class="spotify-row__check" data-spotify-pick="${esc(playlist.id)}" ${selected ? 'checked' : ''} aria-label="Seleccionar ${esc(playlist.name || 'playlist')}">
     <span class="spotify-row__art">${image ? `<img src="${esc(image)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : icon('queue')}</span>
     <span class="spotify-row__copy">
       <strong>${esc(playlist.name || 'Playlist de Spotify')}</strong>
       <span>${esc(playlist.owner || 'Spotify')} · ${plural(count, 'canción', 'canciones')}${tags.length ? ` · ${esc(tags.join(' · '))}` : ''}</span>
+      ${inLibrary ? `<span class="spotify-row__badges"><span class="spotify-badge spotify-badge--ok">${icon('check')} Ya en Davusic</span></span>` : ''}
     </span>
     ${action}
   </div>`;
@@ -6031,10 +6839,10 @@ function spotifyPublicUrlMarkup(disabled) {
   return `<div class="spotify-public">
     <div class="spotify-public__head">
       <strong>Enlace de Spotify</strong>
-      <span>También puedes pegar una playlist pública, o una privada si ya conectaste tu cuenta.</span>
+      <span>Pega un enlace público de playlist, álbum o canción (también <code>spotify.link</code>), o uno privado si ya conectaste tu cuenta.</span>
     </div>
     <div class="import-url-row">
-      <input class="import-input" id="importUrlInput" data-import-url-input type="url" placeholder="https://open.spotify.com/playlist/…" value="${esc(state.import.urlDraft || '')}" autocomplete="off" spellcheck="false" ${disabled ? 'disabled' : ''}>
+      <input class="import-input" id="importUrlInput" data-import-url-input type="url" placeholder="https://open.spotify.com/playlist/…, /album/… o /track/…" value="${esc(state.import.urlDraft || '')}" autocomplete="off" spellcheck="false" ${disabled ? 'disabled' : ''}>
       <button type="button" class="btn btn--primary" data-import-url ${disabled ? 'disabled' : ''}>${icon('link')} Importar</button>
     </div>
     <div class="import-note">${icon('shield')} Los enlaces públicos se leen sin cuenta. Si inicias sesión, Davusic usa la API para tus playlists y Me gusta.</div>
@@ -6044,9 +6852,10 @@ function spotifyPublicUrlMarkup(disabled) {
 function spotifyImportPane(warning, error, tools, disabled) {
   const s = state.spotify;
   const publicUrl = spotifyPublicUrlMarkup(disabled);
+  const bridge = spotifyExportifyBridgeMarkup();
 
   if (!IS_TAURI) {
-    return `<div class="import-pane">${warning}${publicUrl}${tools}</div>`;
+    return `<div class="import-pane">${warning}${bridge}${publicUrl}${tools}</div>`;
   }
 
   if (!s.status) {
@@ -6059,7 +6868,7 @@ function spotifyImportPane(warning, error, tools, disabled) {
           </div>
           <div class="spotify-actions"><button type="button" class="btn btn--soft" data-spotify-refresh>${icon('refresh')} Reintentar</button></div>
         </div>`;
-    return `<div class="import-pane">${warning}${error}${retry}${publicUrl}${tools}</div>`;
+    return `<div class="import-pane">${warning}${error}${bridge}${retry}${publicUrl}${tools}</div>`;
   }
 
   if (s.authBusy) {
@@ -6067,30 +6876,38 @@ function spotifyImportPane(warning, error, tools, disabled) {
   }
 
   if (!s.status.configured || s.editClient) {
-    return `<div class="import-pane">${warning}${error}${spotifySetupMarkup()}${publicUrl}${tools}</div>`;
+    return `<div class="import-pane">${warning}${error}${bridge}${spotifySetupMarkup()}${publicUrl}${tools}</div>`;
   }
 
   if (!s.status.connected) {
-    return `<div class="import-pane">${warning}${error}${spotifyConnectMarkup()}${publicUrl}${tools}</div>`;
+    return `<div class="import-pane">${warning}${error}${bridge}${spotifyConnectMarkup()}${publicUrl}${tools}</div>`;
   }
 
   const listError = s.playlistsError
     ? `<div class="import-warning spotify-alert">${icon('bell')}<span>${esc(s.playlistsError)}</span></div>`
     : '';
-  const rows = (s.playlists || []).map(spotifyPlaylistRow).join('');
+  const filterTokens = s.playlistFilter ? searchTokens(s.playlistFilter) : [];
+  const filteredPlaylists = filterTokens.length
+    ? (s.playlists || []).filter((pl) => {
+        const hay = fold(`${pl.name || ''} ${pl.owner || ''} ${pl.description || ''}`);
+        return filterTokens.every((tok) => hay.includes(tok));
+      })
+    : (s.playlists || []);
+  const selectedIds = s.selectedPlaylists || [];
+  const rows = filteredPlaylists.map(spotifyPlaylistRow).join('');
   const listBody = rows
     ? `<div class="spotify-list">${rows}</div>`
     : s.playlistsLoading
       ? `<div class="spotify-loading"><span class="spinner"></span><span>Leyendo tus playlists…</span></div>`
       : s.playlistsLoaded
-        ? `<div class="import-empty">${icon('queue')}<strong>No hay playlists en esta cuenta</strong><br>Crea una en Spotify o importa Me gusta.</div>`
+        ? `<div class="import-empty">${icon('queue')}<strong>${filterTokens.length ? 'Ninguna playlist coincide con ese filtro' : 'No hay playlists en esta cuenta'}</strong><br>${filterTokens.length ? 'Prueba otro término o limpia el filtro.' : 'Crea una en Spotify o importa Me gusta.'}</div>`
         : `<div class="spotify-loading"><span class="spinner"></span><span>Preparando tus playlists…</span></div>`;
   const more = s.playlistsNextOffset !== null && s.playlistsNextOffset !== undefined
     ? `<div class="spotify-more-row"><button type="button" class="btn btn--ghost" data-spotify-load-more ${s.playlistsLoading ? 'disabled' : ''}>${s.playlistsLoading ? '<span class="spinner"></span> Cargando…' : `${icon('arrow-down')} Cargar más`}</button><span>${s.playlists.length} de ${s.playlistsTotal || s.playlists.length}</span></div>`
     : '';
   const liked = `<div class="spotify-liked">
     <span class="spotify-mark">${icon('heart')}</span>
-    <span class="spotify-card__copy"><strong>Me gusta de Spotify</strong><span>Se creará una playlist local con las canciones que guardaste, listas para streamearlas.</span></span>
+    <span class="spotify-card__copy"><strong>Me gusta de Spotify</strong><span>Se añadirán a tu colección de Me gusta, listos para streamear o combinar con tus archivos locales.</span></span>
     <button type="button" class="btn btn--soft" data-spotify-import-liked>${icon('plus')} Traer</button>
   </div>`;
 
@@ -6105,21 +6922,28 @@ function spotifyImportPane(warning, error, tools, disabled) {
       </span>
     </div>
     ${spotifyAlertMarkup()}
-    <div class="import-actions" style="margin-bottom:8px">
+    <div class="import-actions" style="margin-bottom:4px">
       <button type="button" class="btn btn--primary" data-spotify-import-all ${s.importBusy ? 'disabled' : ''}>${icon('download')} Importar todas</button>
+      ${selectedIds.length ? `<button type="button" class="btn btn--soft" data-spotify-import-selected ${s.importBusy ? 'disabled' : ''}>${icon('plus')} Traer seleccionadas (${selectedIds.length})</button>` : ''}
       <span class="import-actions__spacer"></span>
-      <span class="dim" style="font-size:9px">Como Exportify: Me gusta y todas las playlists, guardadas como referencia.</span>
+      <button type="button" class="link-btn" data-switch-exportify>${icon('globe')} Ir a Exportify</button>
     </div>
     ${liked}
     <div class="spotify-section">
       <div class="spotify-section__head">
         <span class="spotify-section__title"><strong>Tus playlists</strong><span>${s.playlistsLoaded ? `${s.playlists.length} de ${s.playlistsTotal || s.playlists.length}` : 'Cargando desde Spotify'}</span></span>
-        <button type="button" class="link-btn" data-spotify-refresh ${s.playlistsLoading ? 'disabled' : ''}>${icon('refresh')} Actualizar</button>
+        <span class="spotify-row__badges">
+          ${filteredPlaylists.length ? `<button type="button" class="link-btn" data-spotify-select-visible>${filteredPlaylists.every((p) => selectedIds.includes(p.id)) ? 'Quitar selección' : 'Seleccionar visibles'}</button>` : ''}
+          <button type="button" class="link-btn" data-spotify-refresh ${s.playlistsLoading ? 'disabled' : ''}>${icon('refresh')} Actualizar</button>
+        </span>
       </div>
+      ${(s.playlists || []).length > 6 ? `<div class="spotify-filter-row">
+        <input type="search" class="import-input spotify-filter-input" data-spotify-playlist-filter value="${esc(s.playlistFilter || '')}" placeholder="Filtrar tus playlists por nombre o creador…" autocomplete="off" spellcheck="false" aria-label="Filtrar playlists de Spotify">
+      </div>` : ''}
       ${listError}
       ${listBody}
       ${more}
-      <div class="spotify-follow-note">${icon('shield')} Lee playlists propias, colaborativas y las que sigues, con la API oficial. Algunas listas editoriales de Spotify pueden venir vacías.</div>
+      <div class="spotify-follow-note">${icon('shield')} Lee playlists propias, colaborativas y las que sigues, con la API oficial. Si Spotify restringe una lista editorial o «Made for You», puedes completarla con Exportify en un clic.</div>
     </div>
     ${publicUrl}
     ${tools}
@@ -6156,6 +6980,8 @@ function refreshSpotifyViews() {
 function resetSpotifyPlaylists() {
   const s = state.spotify;
   s.playlists = [];
+  s.selectedPlaylists = [];
+  s.playlistFilter = '';
   s.playlistsLoading = false;
   s.playlistsError = '';
   s.playlistsOffset = 0;
@@ -6419,6 +7245,42 @@ async function importSpotifyPlaylist(playlistId, playlistName = '') {
   }
 }
 
+async function importSpotifySelection() {
+  if (!IS_TAURI) {
+    toast('Importar desde Spotify está disponible en la app de escritorio.', 'spotify');
+    return;
+  }
+  const s = state.spotify;
+  const ids = (s.selectedPlaylists || []).filter(Boolean);
+  if (!ids.length || s.importBusy) {
+    if (!ids.length) toast('Marca al menos una playlist de Spotify para traer.', 'bell');
+    return;
+  }
+  s.importBusy = 'selection';
+  s.importProgress = { done: 0, total: ids.length };
+  s.error = '';
+  state.import.loading = true;
+  state.import.loadingMessage = `Leyendo ${plural(ids.length, 'playlist', 'playlists')} de Spotify…`;
+  state.import.error = '';
+  state.import.step = 'source';
+  state.import.tab = 'spotify';
+  renderImport();
+  try {
+    const bundle = await inv('spotify_import_playlists', { playlistIds: ids });
+    s.selectedPlaylists = [];
+    handleImportBundle(bundle);
+  } catch (error) {
+    const message = spotifyErrorText(error);
+    state.import.loading = false;
+    state.import.error = `No se pudieron leer las playlists elegidas. ${message}`;
+    toast(`No se pudieron importar las playlists. ${esc(message)}`, 'bell', 6200);
+  } finally {
+    s.importBusy = '';
+    s.importProgress = { done: 0, total: 0 };
+    if (!state.import.loading) renderImport();
+  }
+}
+
 async function importSpotifyLibrary() {
   if (!IS_TAURI) {
     toast('Importar desde Spotify está disponible en la app de escritorio.', 'spotify');
@@ -6501,6 +7363,15 @@ function handleSpotifyInput(event) {
   if (target.matches('[data-spotify-client-id]')) {
     state.spotify.clientIdDraft = target.value;
     state.spotify.error = '';
+  } else if (target.matches('[data-spotify-playlist-filter]')) {
+    state.spotify.playlistFilter = target.value;
+    const pos = target.selectionStart || target.value.length;
+    rerenderImportPreserveScroll();
+    const next = els.importBody ? qs('[data-spotify-playlist-filter]', els.importBody) : null;
+    if (next) {
+      next.focus();
+      try { next.setSelectionRange(pos, pos); } catch (_) {}
+    }
   }
 }
 
@@ -6613,6 +7484,27 @@ function handleSpotifyAction(target) {
   }
   if (target.closest('[data-spotify-import-all]')) {
     importSpotifyLibrary();
+    return true;
+  }
+  if (target.closest('[data-spotify-import-selected]')) {
+    importSpotifySelection();
+    return true;
+  }
+  if (target.closest('[data-spotify-select-visible]')) {
+    const s = state.spotify;
+    const filterTokens = s.playlistFilter ? searchTokens(s.playlistFilter) : [];
+    const visible = (filterTokens.length
+      ? (s.playlists || []).filter((pl) => {
+          const hay = fold(`${pl.name || ''} ${pl.owner || ''} ${pl.description || ''}`);
+          return filterTokens.every((tok) => hay.includes(tok));
+        })
+      : (s.playlists || [])).map((pl) => pl.id);
+    const set = new Set(s.selectedPlaylists || []);
+    const allSelected = visible.length && visible.every((id) => set.has(id));
+    if (allSelected) visible.forEach((id) => set.delete(id));
+    else visible.forEach((id) => set.add(id));
+    s.selectedPlaylists = [...set];
+    rerenderImportPreserveScroll();
     return true;
   }
   if (target.closest('[data-spotify-load-more]')) {
@@ -6891,33 +7783,33 @@ function renderImportSource() {
     const totalTracks = exportable.reduce((sum, playlist) => sum + playlist.tracks.length, 0);
     return `<div class="import-pane">
       ${warning}${error}
-      <p class="import-pane__lede">Exportify saca tus playlists y tus Me gusta de Spotify con tu cuenta de siempre: sin Premium y sin configurar nada. Davusic recoge la descarga y la importa por ti.</p>
+      <p class="import-pane__lede">Exportify saca tus playlists y tus Me gusta de Spotify con tu cuenta de siempre: sin Premium, sin Client ID y sin configurar nada. Davusic lo abre en su propia ventana integrada, captura tus ZIP o CSV y los empareja con tu música.</p>
       <div class="spotify-card exportify-guide">
         <div class="spotify-steps">
           <div class="spotify-step">
             <span class="spotify-step__n">1</span>
-            <span class="exportify-step-open">Abre Exportify e inicia sesión con tu cuenta de Spotify.
-              <button class="btn btn--primary" data-exportify-open>${icon('globe')} Abrir Exportify</button>
+            <span class="exportify-step-open">Abre Exportify integrado e inicia sesión con tu cuenta de Spotify.
+              <button class="btn btn--primary" data-exportify-open>${icon('globe')} Abrir Exportify aquí</button>
             </span>
           </div>
           <div class="spotify-step">
             <span class="spotify-step__n">2</span>
-            <span>Pulsa <strong>Export All</strong> para llevártelo todo en un ZIP, o <strong>Export</strong> en las playlists que quieras.</span>
+            <span>Pulsa <strong>Export All</strong> para llevártelo todo en un ZIP (incluye <em>Me gusta</em>), o <strong>Export</strong> en las playlists que quieras.</span>
           </div>
           <div class="spotify-step">
             <span class="spotify-step__n">3</span>
-            <span>Vuelve aquí. Davusic detecta la descarga y te deja elegir qué playlists traer.</span>
+            <span>Al terminar la descarga en la ventana de Exportify, Davusic vuelve al frente y abre tus playlists listas para revisar.</span>
           </div>
         </div>
       </div>
       <div class="exportify-downloads" data-exportify-downloads aria-live="polite">${exportifyDownloadsInner()}</div>
       <div class="import-actions">
-        <span class="exportify-manual">¿No aparece? <button class="link-btn" data-exportify-file ${disabled ? 'disabled' : ''}>Elige el CSV o ZIP a mano</button></span>
+        <span class="exportify-manual">¿Tienes el archivo en otro sitio? <button class="link-btn" data-exportify-file ${disabled ? 'disabled' : ''}>Elige el CSV o ZIP a mano</button></span>
       </div>
       <div class="import-callout">
         <div class="import-callout__copy">
           <strong>Exportar desde Davusic</strong>
-          <span>${exportable.length ? `${plural(exportable.length, 'playlist', 'playlists')} · ${plural(totalTracks, 'canción', 'canciones')} listas para llevar.` : 'Aún no tienes playlists propias para exportar.'}</span>
+          <span>${exportable.length ? `${plural(exportable.length, 'playlist', 'playlists')} · ${plural(totalTracks, 'canción', 'canciones')} listas para llevar (conservando sus Track URI de Spotify).` : 'Aún no tienes playlists propias para exportar.'}</span>
         </div>
         <button class="btn btn--soft" data-exportify-export ${disabled || !exportable.length ? 'disabled' : ''}>${icon('download')} Exportar ZIP compatible</button>
       </div>
@@ -6955,11 +7847,108 @@ function renderImportSource() {
   </div>`;
 }
 
-function importBundleTracks(playlists) {
+function primaryArtistName(artist) {
+  const base = String(artist || '').split(/[,;]/)[0].trim();
+  const match = base.match(/^(.*?)\s+(?:feat\.?|ft\.?|featuring)\s+/i);
+  return match && match[1].trim() ? match[1].trim() : base;
+}
+
+function localMatchKey(title, artist) {
+  return `${fold(title)}|${fold(primaryArtistName(artist))}`;
+}
+
+function buildLocalTrackMatcher() {
+  const byExact = new Map();
+  const byTitle = new Map();
+  for (const track of state.local.tracks || []) {
+    if (!track || !track.title) continue;
+    const key = localMatchKey(track.title, track.artist);
+    if (!byExact.has(key)) byExact.set(key, []);
+    byExact.get(key).push(track);
+    const tKey = fold(track.title);
+    if (!byTitle.has(tKey)) byTitle.set(tKey, []);
+    byTitle.get(tKey).push(track);
+  }
+  return { byExact, byTitle };
+}
+
+function findMatchingLocalTrack(matcher, track) {
+  if (!matcher || !track || !track.title) return null;
+  const dur = Number(track.duration) || 0;
+  const durationFits = (candidate) => dur <= 0 || !candidate.duration || Math.abs(candidate.duration - dur) <= 10;
+  const exactList = matcher.byExact.get(localMatchKey(track.title, track.artist)) || [];
+  const exact = exactList.find(durationFits);
+  if (exact) return exact;
+  const wantArtist = fold(primaryArtistName(track.artist));
+  if (!wantArtist) return null;
+  const titleList = matcher.byTitle.get(fold(track.title)) || [];
+  return titleList.find((candidate) => {
+    const haveArtist = fold(primaryArtistName(candidate.artist));
+    return haveArtist && (haveArtist.includes(wantArtist) || wantArtist.includes(haveArtist)) && durationFits(candidate);
+  }) || null;
+}
+
+function findExistingUserPlaylist(playlist) {
+  if (!playlist) return null;
+  if (playlist.source_id === 'liked' || isLikedCollectionName(playlist.name)) return 'liked';
+  const sid = String(playlist.source_id || '');
+  const foldedName = fold(playlist.name);
+  return (state.userPlaylists || []).find((entry) => {
+    if (!entry || entry.source === 'demo') return false;
+    if (sid && entry.source_id && entry.source_id === sid) return true;
+    return foldedName && fold(entry.name) === foldedName;
+  }) || null;
+}
+
+function resolvedTrackIdForDiff(track, localMatcher, useLocal) {
+  if (useLocal) {
+    const local = findMatchingLocalTrack(localMatcher, track);
+    if (local) return local.id;
+  }
+  const uri = youtubeWatchUrl(track.uri || '');
+  const spotifyUri = track.spotify_uri || (/^spotify:track:|open\.spotify\.com\/track\//i.test(String(track.uri || '')) ? String(track.uri) : '');
+  for (const existing of state.stream.tracks || []) {
+    if (!existing) continue;
+    const vid = youtubeVideoId(uri);
+    if (vid && youtubeVideoId(existing.uri || '') === vid) return existing.id;
+    if (spotifyUri && existing.spotify_uri === spotifyUri) return existing.id;
+    if (streamIdentityKey(existing) === streamIdentityKey(track)) return existing.id;
+  }
+  return streamIdFor({ ...track, uri });
+}
+
+function playlistSyncDiff(playlist, localMatcher, useLocal) {
+  const existing = findExistingUserPlaylist(playlist);
+  const tracks = playlist.tracks || [];
+  let localCount = 0;
+  const existingSet = existing === 'liked'
+    ? state.likesSet
+    : existing
+      ? new Set(existing.track_ids || [])
+      : null;
+  let newCount = 0;
+  let alreadyCount = 0;
+  for (const track of tracks) {
+    if (findMatchingLocalTrack(localMatcher, track)) localCount += 1;
+    if (existingSet) {
+      const id = resolvedTrackIdForDiff(track, localMatcher, useLocal);
+      if (existingSet.has(id)) alreadyCount += 1;
+      else newCount += 1;
+    } else {
+      newCount += 1;
+    }
+  }
+  return { existing, localCount, newCount, alreadyCount };
+}
+
+function importBundleTracks(playlists, options = {}) {
+  const useLocal = options.useLocal !== undefined ? options.useLocal : state.import.useLocalMatches !== false;
+  const matcher = buildLocalTrackMatcher();
   const items = [];
   playlists.forEach((playlist) => {
     (playlist.tracks || []).forEach((track) => {
       if (!track || !track.title) return;
+      const localMatch = useLocal ? findMatchingLocalTrack(matcher, track) : null;
       items.push({
         key: String(track.id || `${playlist.id}:${items.length}`),
         track: {
@@ -6970,8 +7959,16 @@ function importBundleTracks(playlists) {
           duration: Number(track.duration) || 0,
           uri: String(track.uri || ''),
           cover: String(track.cover || ''),
+          year: Number(track.year) || null,
+          genre: String(track.genre || ''),
+          track_number: Number(track.track_number) || null,
+          disc_number: Number(track.disc_number) || null,
+          isrc: String(track.isrc || ''),
+          spotify_uri: String(track.spotify_uri || ''),
         },
+        localMatch,
         playlist: playlist.name,
+        playlistSourceId: playlist.source_id || '',
         playlistId: playlist.id,
         progressBest: null,
         matchDone: false,
@@ -6988,10 +7985,30 @@ function renderImportReview() {
   const selected = selectedImportPlaylists();
   const total = selected.reduce((sum, playlist) => sum + (playlist.tracks || []).length, 0);
   const cover = bundle.cover || '';
+  const hasPartial = playlists.some((playlist) => playlist.partial);
+  const matcher = buildLocalTrackMatcher();
+  const useLocal = state.import.useLocalMatches !== false;
+  const diffs = new Map(playlists.map((pl) => [pl.id, playlistSyncDiff(pl, matcher, useLocal)]));
+  const selectedLocalTotal = selected.reduce((sum, pl) => sum + (diffs.get(pl.id)?.localCount || 0), 0);
+  const hasExistingSelected = selected.some((pl) => {
+    const d = diffs.get(pl.id);
+    return d?.existing && d.existing !== 'liked';
+  });
   const warnings = Array.isArray(bundle.warnings) && bundle.warnings.length
-    ? `<div class="import-warning">${icon('bell')}<span>${bundle.warnings.slice(0, 4).map(esc).join('<br>')}</span></div>`
+    ? `<div class="import-warning">${icon('bell')}<span>${bundle.warnings.slice(0, 4).map(esc).join('<br>')}${hasPartial ? ` <button type="button" class="link-btn" data-switch-exportify>${icon('globe')} Completar con Exportify →</button>` : ''}</span></div>`
     : '';
   const error = state.import.error ? `<div class="import-warning">${icon('bell')}<span>${esc(state.import.error)}</span></div>` : '';
+  const syncBar = (state.local.tracks.length || hasExistingSelected) ? `<div class="import-sync-bar">
+    ${state.local.tracks.length ? `<label class="import-check-inline">
+      <input type="checkbox" data-import-use-local ${useLocal ? 'checked' : ''}>
+      <span>Usar archivos locales si coinciden${selectedLocalTotal ? ` (<strong>${plural(selectedLocalTotal, 'pista', 'pistas')} en tu PC</strong>)` : ''}</span>
+    </label>` : ''}
+    ${hasExistingSelected ? `<span class="import-sync-modes">
+      <span class="dim">Playlists existentes:</span>
+      <button type="button" class="chip ${state.import.syncMode !== 'replace' ? 'is-active' : ''}" data-import-sync-mode="merge">Añadir nuevas</button>
+      <button type="button" class="chip ${state.import.syncMode === 'replace' ? 'is-active' : ''}" data-import-sync-mode="replace">Sincronizar orden</button>
+    </span>` : ''}
+  </div>` : '';
   return `<div class="import-pane">
     <div class="import-bundle-head">
       ${cover ? `<img class="import-bundle-head__cover" src="${esc(cover)}" alt="">` : `<span class="import-source__icon">${icon('file')}</span>`}
@@ -6999,12 +8016,33 @@ function renderImportReview() {
       <button class="link-btn" data-import-new>Empezar de nuevo</button>
     </div>
     ${warnings}${error}
+    ${syncBar}
     <div class="import-playlist-pick">
-      ${playlists.map((playlist) => `<label class="import-playlist-option">
-        <input type="checkbox" data-import-playlist="${esc(playlist.id)}" ${selected.some((item) => item.id === playlist.id) ? 'checked' : ''}>
-        <span class="import-playlist-option__copy"><strong>${esc(playlist.name)}</strong><span>${esc(playlist.description || (playlist.source ? `Origen: ${importOriginLabel(playlist.source)}` : 'Lista importada'))}</span></span>
-        <span class="import-playlist-option__count">${plural((playlist.tracks || []).length, 'pista', 'pistas')}</span>
-      </label>`).join('')}
+      ${playlists.map((playlist) => {
+        const diff = diffs.get(playlist.id) || { existing: null, localCount: 0, newCount: (playlist.tracks || []).length, alreadyCount: 0 };
+        const badges = [];
+        if (diff.existing === 'liked') {
+          badges.push(diff.newCount > 0 ? `<span class="spotify-badge spotify-badge--accent">+${diff.newCount} a Me gusta</span>` : `<span class="spotify-badge spotify-badge--ok">Me gusta al día</span>`);
+        } else if (diff.existing) {
+          badges.push(diff.newCount > 0 ? `<span class="spotify-badge spotify-badge--accent">+${diff.newCount} nuevas</span>` : `<span class="spotify-badge spotify-badge--ok">Al día</span>`);
+        } else {
+          badges.push(`<span class="spotify-badge">Nueva</span>`);
+        }
+        if (diff.localCount > 0 && useLocal) {
+          badges.push(`<span class="spotify-badge spotify-badge--ok">${diff.localCount} locales</span>`);
+        }
+        if (playlist.partial) {
+          badges.push(`<span class="spotify-badge">Parcial</span>`);
+        }
+        return `<label class="import-playlist-option">
+          <input type="checkbox" data-import-playlist="${esc(playlist.id)}" ${selected.some((item) => item.id === playlist.id) ? 'checked' : ''}>
+          <span class="import-playlist-option__copy">
+            <strong>${esc(playlist.name)}</strong>
+            <span>${esc(playlist.description || (playlist.source ? `Origen: ${importOriginLabel(playlist.source)}` : 'Lista importada'))}</span>
+          </span>
+          <span class="spotify-row__badges">${badges.join('')}<span class="import-playlist-option__count">${plural((playlist.tracks || []).length, 'pista', 'pistas')}</span></span>
+        </label>`;
+      }).join('')}
     </div>
     <div class="import-actions">
       <button class="link-btn" data-import-toggle-playlists>${selected.length === playlists.length ? 'Quitar todas' : 'Seleccionar todas'}</button>
@@ -7014,7 +8052,7 @@ function renderImportReview() {
       <button class="btn btn--primary" data-import-save ${total ? '' : 'disabled'}>${icon('plus')} Añadir a la biblioteca${total ? ` (${total})` : ''}</button>
     </div>
     ${renderImportTools()}
-    <div class="import-note">${icon('sparkle')} No se descargan archivos. Davusic guarda título, artista y enlace para reproducirlas en streaming, como en Spotify. Buscar coincidencias es opcional y deja el enlace de YouTube listo para un arranque más rápido.</div>
+    <div class="import-note">${icon('sparkle')} No se descargan archivos. Davusic enlaza las canciones que ya tengas en tu PC y guarda las demás para streamearlas al pulsar play.</div>
   </div>`;
 }
 
@@ -7034,31 +8072,42 @@ function selectedImportCount() {
 }
 
 function renderImportMatchRow(item, index, matching) {
+  if (item.localMatch && state.import.useLocalMatches !== false) {
+    return `<div class="import-match-row is-selected" data-import-match-row="${esc(item.key)}">
+      <span class="import-match-row__num">${index + 1}</span>
+      <span class="import-match-row__copy"><strong>${esc(item.track.title)}</strong><span>${esc(item.track.artist || 'Artista desconocido')} · ${esc(item.playlist)}</span></span>
+      <span class="import-match-select" style="display:flex;align-items:center;color:var(--positive)">Archivo local: ${esc(item.localMatch.title)}</span>
+      <span class="import-match-status is-ok">${icon('check')} En tu PC</span>
+    </div>`;
+  }
   const match = matchForItem(item);
   const candidates = match?.candidates || [];
   const chosen = state.import.selection[item.key] || '';
   const best = match?.best || null;
   const error = match?.error || '';
+  const deferred = !candidates.length && !matching && /al pulsar play/i.test(error);
   const rowClass = chosen ? 'is-selected' : '';
   let status = '';
   if (matching) {
     status = item.matchDone
-      ? `<span class="import-match-status ${item.progressBest ? 'is-work' : 'is-bad'}">${item.progressBest ? icon('check') + ' Posible' : 'Sin resultado'}</span>`
+      ? `<span class="import-match-status ${item.progressBest ? 'is-work' : 'is-bad'}">${item.progressBest ? icon('check') + ' Posible' : 'Al reproducir'}</span>`
       : `<span class="import-match-status is-work"><span class="spinner"></span> Buscando</span>`;
   } else if (chosen) {
     status = `<span class="import-match-status is-ok">${icon('check')} Lista</span>`;
   } else if (candidates.length) {
     status = `<span class="import-match-status">${icon('sliders')} Elegir</span>`;
+  } else if (deferred) {
+    status = `<span class="import-match-status" title="${esc(error)}">${icon('play')} Al reproducir</span>`;
   } else {
     status = `<span class="import-match-status is-bad" title="${esc(error)}">${icon('x')} Sin resultado</span>`;
   }
-  return `<div class="import-match-row ${rowClass} ${!candidates.length && !matching ? 'is-missing' : ''}" data-import-match-row="${esc(item.key)}">
+  return `<div class="import-match-row ${rowClass} ${!candidates.length && !matching && !deferred ? 'is-missing' : ''}" data-import-match-row="${esc(item.key)}">
     <span class="import-match-row__num">${index + 1}</span>
     <span class="import-match-row__copy"><strong>${esc(item.track.title)}</strong><span>${esc(item.track.artist || 'Artista desconocido')} · ${esc(item.playlist)}</span></span>
     ${matching
       ? `<span class="import-match-select">Buscando en YouTube…</span>`
       : `<select class="import-match-select" data-import-candidate="${esc(item.key)}" aria-label="Coincidencia para ${esc(item.track.title)}">
-          <option value="" ${chosen ? '' : 'selected'}>${candidates.length ? 'Elegir coincidencia…' : 'Omitir / sin resultado'}</option>
+          <option value="" ${chosen ? '' : 'selected'}>${candidates.length ? 'Elegir coincidencia…' : (deferred ? 'Se resolverá al pulsar play' : 'Al pulsar play / sin resultado')}</option>
           ${candidates.map((candidate, candidateIndex) => `<option value="${esc(candidate.url)}" ${chosen === candidate.url ? 'selected' : ''}>${candidateIndex === 0 && best ? '★ ' : ''}${esc(candidate.title)} · ${esc(candidate.channel || 'YouTube')} (${candidate.score})</option>`).join('')}
         </select>`}
     ${status}
@@ -7087,7 +8136,7 @@ function renderImportMatches() {
       <button class="btn btn--primary" data-import-save><span id="importDownloadLabel">${icon('plus')} Guardar referencias${items.length ? ` (${items.length})` : ''}</span></button>
     </div>
     ${renderImportTools()}
-    <div class="import-note">${icon('sparkle')} Se guarda el enlace de YouTube, no el archivo. Al pulsar play, Davusic streamea la canción.</div>
+    <div class="import-note">${icon('sparkle')} Puedes elegir el enlace de YouTube ahora o guardar las referencias directamente; Davusic resolverá el resto al pulsar play.</div>
   </div>`;
 }
 
@@ -7108,7 +8157,10 @@ function renderImportDownloading() {
 function renderImportDone() {
   const result = state.import.result || { downloaded: [], errors: [] };
   const created = result.createdPlaylists || [];
-  const playlistLinks = created.map((playlist) => `<button class="btn btn--ghost" data-import-open-playlist="${esc(playlist.id)}">${icon('queue')} ${esc(playlist.name)}</button>`).join('');
+  const playlistAction = (playlist) => playlist.isLiked || playlist.id === 'liked'
+    ? `data-import-open-liked`
+    : `data-import-open-playlist="${esc(playlist.id)}"`;
+  const playlistLinks = created.map((playlist) => `<button class="btn btn--ghost" ${playlistAction(playlist)}>${icon(playlist.isLiked || playlist.id === 'liked' ? 'heart' : 'queue')} ${esc(playlist.name)}</button>`).join('');
   const errors = Array.isArray(result.errors) && result.errors.length
     ? `<div class="import-warning" style="text-align:left;margin-top:12px">${icon('bell')}<span>${result.errors.slice(0, 6).map(esc).join('<br>')}${result.errors.length > 6 ? `<br>… y ${result.errors.length - 6} más.` : ''}</span></div>`
     : '';
@@ -7116,15 +8168,16 @@ function renderImportDone() {
     <div class="import-success">
       <span class="import-success__icon">${icon('check')}</span>
       <h3>${result.downloaded?.length ? 'Playlists listas para reproducir' : 'No se guardó ninguna pista'}</h3>
-      <p>${result.downloaded?.length ? 'Las canciones se han guardado como referencia. Púlsalas para streamearlas desde este equipo, sin descargar la biblioteca entera.' : 'Revisa las playlists y vuelve a intentarlo.'}</p>
+      <p>${result.downloaded?.length ? 'Las canciones se han guardado como referencia (y las que ya tenías en tu PC se han enlazado en local). Púlsalas para escucharlas al instante.' : 'Revisa las playlists y vuelve a intentarlo.'}</p>
       <div class="import-success__stats">
-        <span>${plural(result.downloaded?.length || 0, 'pista añadida', 'pistas añadidas')}</span>
-        <span>${plural(created.length, 'playlist creada', 'playlists creadas')}</span>
+        <span>${plural(result.downloaded?.length || 0, 'pista lista', 'pistas listas')}</span>
+        ${result.localLinked ? `<span>${plural(result.localLinked, 'en tu PC', 'en tu PC')}</span>` : ''}
+        <span>${plural(created.length, 'colección actualizada', 'colecciones actualizadas')}</span>
         ${result.errors?.length ? `<span>${plural(result.errors.length, 'error', 'errores')}</span>` : ''}
       </div>
       ${errors}
       <div class="import-success__actions">
-        ${created.length ? `<button class="btn btn--primary" data-import-open-playlist="${esc(created[0].id)}">${icon('play')} Abrir playlist</button>` : `<button class="btn btn--primary" data-import-open-library>${icon('library')} Abrir biblioteca</button>`}
+        ${created.length ? `<button class="btn btn--primary" ${playlistAction(created[0])}>${icon('play')} Abrir ${created[0].isLiked || created[0].id === 'liked' ? 'Me gusta' : 'playlist'}</button>` : `<button class="btn btn--primary" data-import-open-library>${icon('library')} Abrir biblioteca</button>`}
         ${playlistLinks}
         <button class="btn btn--ghost" data-import-new>${icon('plus')} Importar otra</button>
       </div>
@@ -7140,7 +8193,7 @@ function exportifyTrackPayload(track) {
     artist: String(track.artist || ''),
     album: String(track.album || ''),
     duration: Number(track.duration) || 0,
-    uri: String(track.uri || track.path || ''),
+    uri: String(track.spotify_uri || track.uri || track.path || ''),
   };
 }
 
@@ -7211,12 +8264,14 @@ async function exportExportifyPlaylist(id) {
 const exportifyScan = {
   files: [],
   folder: '',
+  customFolder: false,
   loaded: false,
   busy: false,
   timer: 0,
   signature: '',
   armedAt: 0,
   pending: '',
+  selected: new Set(),
   imported: new Set(),
 };
 const EXPORTIFY_POLL_MS = 2000;
@@ -7260,33 +8315,60 @@ function exportifyDownloadsInner() {
   if (!IS_TAURI || MOBILE_PREVIEW) return '';
   const scan = exportifyScan;
   const folder = esc(exportifyFolderName());
+  const folderBar = `<div class="exportify-folder-bar">
+    <span>Carpeta vigilada:</span>
+    <code title="${esc(scan.folder || folder)}">${esc(scan.folder || folder)}</code>
+    <button type="button" class="link-btn" data-exportify-refresh>${icon('refresh')} Actualizar</button>
+    <button type="button" class="link-btn" data-exportify-folder>Cambiar carpeta</button>
+    ${scan.customFolder ? `<button type="button" class="link-btn" data-exportify-folder-reset>Por defecto</button>` : ''}
+  </div>`;
   const waiting = scan.armedAt
-    ? `<div class="spotify-loading exportify-waiting"><span class="spinner"></span><span>Esperando la descarga de Exportify en <strong>${folder}</strong>. Se abrirá sola en cuanto termine.</span></div>`
+    ? `<div class="spotify-loading exportify-waiting"><span class="spinner"></span><span>Esperando la descarga de Exportify en <strong>${folder}</strong>. Se abrirá sola al completarse.</span><button type="button" class="link-btn" data-exportify-disarm>Pausar espera</button></div>`
     : '';
   if (!scan.loaded) {
-    return `<div class="spotify-loading"><span class="spinner"></span><span>Buscando descargas de Exportify…</span></div>`;
+    return `${folderBar}<div class="spotify-loading"><span class="spinner"></span><span>Buscando descargas de Exportify…</span></div>`;
   }
   if (!scan.files.length) {
-    return waiting || `<div class="import-note">${icon('clock')} Todavía no hay archivos de Exportify en <strong>${folder}</strong>. Cuando descargues uno aparecerá aquí.</div>`;
+    return `${folderBar}${waiting || `<div class="import-note">${icon('clock')} Todavía no hay archivos de Exportify en <strong>${folder}</strong>. Cuando descargues uno aparecerá aquí.</div>`}`;
   }
   const rows = scan.files.map((file, index) => {
     const done = scan.imported.has(exportifyFileKey(file));
+    const checked = scan.selected.has(file.path);
+    const kind = String(file.kind || (String(file.name || '').toLowerCase().endsWith('.zip') ? 'zip' : 'csv')).toUpperCase();
+    const previewNames = Array.isArray(file.playlistNames) && file.playlistNames.length
+      ? file.playlistNames.join(', ') + (file.playlists > file.playlistNames.length ? ` y ${file.playlists - file.playlistNames.length} más` : '')
+      : '';
     const detail = [
       exportifyAgo(file.modified),
       plural(file.playlists, 'playlist', 'playlists'),
       plural(file.tracks, 'canción', 'canciones'),
-      done ? 'ya abierto' : '',
+      previewNames,
     ].filter(Boolean).join(' · ');
-    return `<div class="spotify-row">
+    const badges = [
+      `<span class="spotify-badge">${esc(kind)}</span>`,
+      file.hasLiked ? `<span class="spotify-badge spotify-badge--accent">Incluye Me gusta</span>` : '',
+      done ? `<span class="spotify-badge spotify-badge--ok">${icon('check')} Ya abierto</span>` : '',
+    ].filter(Boolean).join('');
+    return `<div class="spotify-row spotify-row--pick">
+      <input type="checkbox" class="spotify-row__check" data-exportify-pick="${index}" ${checked ? 'checked' : ''} aria-label="Seleccionar ${esc(file.name)}">
       <span class="spotify-row__art">${icon(done ? 'check' : 'file')}</span>
-      <span class="spotify-row__copy"><strong>${esc(file.name)}</strong><span>${esc(detail)}</span></span>
+      <span class="spotify-row__copy">
+        <strong>${esc(file.name)}</strong>
+        <span>${esc(detail)}</span>
+        ${badges ? `<span class="spotify-row__badges">${badges}</span>` : ''}
+      </span>
       <button type="button" class="btn btn--soft spotify-row__action" data-exportify-download="${index}">${icon('plus')} Importar</button>
     </div>`;
   }).join('');
+  const selectedCount = scan.files.filter((file) => scan.selected.has(file.path)).length;
+  const pickBtn = selectedCount
+    ? `<button type="button" class="btn btn--soft" data-exportify-import-selected>${icon('plus')} Importar seleccionadas (${selectedCount})</button>`
+    : '';
   const all = scan.files.length > 1
     ? `<button type="button" class="link-btn" data-exportify-download="all">Importar los ${scan.files.length} juntos</button>`
     : '';
-  return `<div class="exportify-downloads__head"><strong>Detectado en ${folder}</strong><span class="import-actions__spacer"></span>${all}</div>
+  return `${folderBar}
+    <div class="exportify-downloads__head"><strong>Detectado en ${folder}</strong><span class="import-actions__spacer"></span>${pickBtn}${all}</div>
     <div class="spotify-list">${rows}</div>
     ${waiting}`;
 }
@@ -7303,12 +8385,18 @@ async function refreshExportifyDownloads() {
   try {
     const result = await inv('exportify_downloads');
     const files = Array.isArray(result?.files) ? result.files : [];
-    const signature = files.map(exportifyFileKey).join('\n');
+    const customFolder = Boolean(result?.customFolder);
+    const signature = `${result?.folder || ''}|${customFolder}\n` + files.map(exportifyFileKey).join('\n');
     let changed = !scan.loaded || signature !== scan.signature;
     scan.files = files;
     scan.folder = String(result?.folder || '');
+    scan.customFolder = customFolder;
     scan.loaded = true;
     scan.signature = signature;
+    const validPaths = new Set(files.map((f) => f.path));
+    for (const p of [...scan.selected]) {
+      if (!validPaths.has(p)) scan.selected.delete(p);
+    }
     if (!exportifyPaneActive()) return;
     if (scan.armedAt && Date.now() - scan.armedAt > EXPORTIFY_ARMED_MS) {
       scan.armedAt = 0;
@@ -7335,13 +8423,72 @@ async function refreshExportifyDownloads() {
   }
 }
 
-function openExportifyGuided() {
-  openExternalUrl('https://exportify.net/');
-  if (!IS_TAURI || MOBILE_PREVIEW) return;
+async function openExportifyGuided() {
+  if (!IS_TAURI || MOBILE_PREVIEW) {
+    openExternalUrl('https://exportify.net/');
+    return;
+  }
   exportifyScan.armedAt = Date.now();
   exportifyScan.pending = '';
   updateExportifyDownloadsDom();
   syncExportifyPolling();
+  try {
+    await inv('open_exportify_window');
+  } catch (error) {
+    openExternalUrl('https://exportify.net/');
+    toast(`Abriendo Exportify en el navegador. ${esc(error?.message || error || '')}`, 'globe', 4200);
+  }
+}
+
+function disarmExportify() {
+  exportifyScan.armedAt = 0;
+  exportifyScan.pending = '';
+  updateExportifyDownloadsDom();
+}
+
+async function chooseExportifyFolder() {
+  if (!IS_TAURI) return;
+  try {
+    const result = await inv('choose_exportify_folder');
+    if (!result) return;
+    exportifyScan.folder = String(result.folder || '');
+    exportifyScan.customFolder = Boolean(result.customFolder);
+    exportifyScan.files = Array.isArray(result.files) ? result.files : [];
+    exportifyScan.loaded = true;
+    exportifyScan.signature = '';
+    updateExportifyDownloadsDom();
+    toast(`Carpeta de Exportify actualizada: <strong>${esc(exportifyFolderName())}</strong>.`, 'folder', 3800);
+  } catch (error) {
+    toast(`No se pudo elegir la carpeta. ${esc(error?.message || error || '')}`, 'bell', 5000);
+  }
+}
+
+async function resetExportifyFolder() {
+  if (!IS_TAURI) return;
+  try {
+    const result = await inv('reset_exportify_folder');
+    exportifyScan.folder = String(result?.folder || '');
+    exportifyScan.customFolder = false;
+    exportifyScan.files = Array.isArray(result?.files) ? result.files : [];
+    exportifyScan.loaded = true;
+    exportifyScan.signature = '';
+    updateExportifyDownloadsDom();
+    toast('Has vuelto a la carpeta de descargas por defecto.', 'folder', 3400);
+  } catch (error) {
+    toast(`No se pudo restablecer la carpeta. ${esc(error?.message || error || '')}`, 'bell', 5000);
+  }
+}
+
+function importSelectedExportifyFiles() {
+  const paths = exportifyScan.files
+    .filter((file) => exportifyScan.selected.has(file.path))
+    .map((file) => file.path);
+  if (!paths.length) {
+    toast('Marca al menos un archivo de Exportify para importar.', 'bell');
+    return;
+  }
+  exportifyScan.selected.clear();
+  importExportifyDownloads(paths);
 }
 
 async function importExportifyDownloads(paths, options = {}) {
@@ -7408,14 +8555,14 @@ async function importExportifyFile() {
   }
 }
 
-async function importPlaylistPath(path) {
+async function importPlaylistPath(path, tab = 'file') {
   if (!IS_TAURI) {
     toast('Importar archivos está disponible en la app de escritorio.', 'file');
     return;
   }
   if (!path) return;
   state.import.step = 'source';
-  state.import.tab = 'file';
+  state.import.tab = tab;
   state.import.loading = true;
   state.import.loadingMessage = 'Leyendo la playlist…';
   state.import.error = '';
@@ -7558,59 +8705,109 @@ function commitImportedStreams() {
   if (state.import.downloading) return;
   state.import.matching = false;
   const fromMatches = state.import.step === 'matches' && (state.import.items || []).length;
+  const selectedPlaylists = selectedImportPlaylists();
+  const useLocal = state.import.useLocalMatches !== false;
   const items = fromMatches
-    ? state.import.items.filter((item) => state.import.selection[item.key] || item.track)
-    : importBundleTracks(selectedImportPlaylists());
+    ? state.import.items.filter((item) => state.import.selection[item.key] || item.localMatch || item.track)
+    : importBundleTracks(selectedPlaylists, { useLocal });
   const usable = fromMatches
-    ? items.filter((item) => state.import.selection[item.key] || item.track?.title)
+    ? items.filter((item) => state.import.selection[item.key] || item.localMatch || item.track?.title)
     : items;
   if (!usable.length) {
     toast('Selecciona al menos una playlist con canciones.', 'bell');
     return;
   }
-  const groups = new Map();
-  usable.forEach((item) => {
+
+  const streamPayloads = [];
+  const streamItemIndices = [];
+  usable.forEach((item, index) => {
+    if (useLocal && item.localMatch) return;
     const chosen = fromMatches ? (state.import.selection[item.key] || item.track.uri || '') : (item.track.uri || '');
-    const adopted = adoptStreamTrack({
+    streamPayloads.push({
       title: item.track.title,
       artist: item.track.artist,
       album: item.track.album,
       duration: item.track.duration,
       uri: chosen,
       cover: item.track.cover || '',
-    }, { silent: true });
-    const name = item.playlist || 'Playlist importada';
-    if (!groups.has(name)) groups.set(name, []);
-    groups.get(name).push(adopted.id);
+      year: item.track.year || null,
+      genre: item.track.genre || '',
+      track_number: item.track.track_number || null,
+      disc_number: item.track.disc_number || null,
+      isrc: item.track.isrc || '',
+      spotify_uri: item.track.spotify_uri || '',
+    });
+    streamItemIndices.push(index);
   });
-  persistStreams();
+  const adoptedList = streamPayloads.length ? adoptStreamTracksBatch(streamPayloads, { silent: true }) : [];
+  const adoptedByItemIndex = new Map();
+  streamItemIndices.forEach((itemIdx, pos) => {
+    if (adoptedList[pos]) adoptedByItemIndex.set(itemIdx, adoptedList[pos]);
+  });
+
+  const groups = new Map();
+  const groupMeta = new Map();
+  let localLinked = 0;
+  usable.forEach((item, index) => {
+    const trackId = (useLocal && item.localMatch)
+      ? item.localMatch.id
+      : adoptedByItemIndex.get(index)?.id;
+    if (!trackId) return;
+    if (useLocal && item.localMatch) localLinked += 1;
+    const name = item.playlist || 'Playlist importada';
+    if (!groups.has(name)) {
+      groups.set(name, []);
+      groupMeta.set(name, { sourceId: item.playlistSourceId || '' });
+    }
+    groups.get(name).push(trackId);
+  });
+  if (streamPayloads.length) persistStreams();
+
+  const replaceExisting = state.import.syncMode === 'replace';
   const created = [];
   groups.forEach((ids, name) => {
-    if (isLikedCollectionName(name)) {
+    const meta = groupMeta.get(name) || {};
+    if (meta.sourceId === 'liked' || isLikedCollectionName(name)) {
       addIdsToLikes(ids);
-      created.push({ id: 'liked', name: 'Me gusta', count: state.likes.length });
+      created.push({ id: 'liked', name: 'Me gusta', count: state.likes.length, isLiked: true });
       return;
     }
-    let playlist = state.userPlaylists.find((entry) => fold(entry.name) === fold(name) && entry.source !== 'demo');
+    let playlist = state.userPlaylists.find((entry) => {
+      if (!entry || entry.source === 'demo') return false;
+      if (meta.sourceId && entry.source_id && entry.source_id === meta.sourceId) return true;
+      return fold(entry.name) === fold(name);
+    });
     if (!playlist) {
       playlist = {
         id: uid('playlist'),
         name: String(name).slice(0, 80),
         description: `Importada desde ${importOriginLabel(state.import.bundle?.origin)} · streaming`,
         source: 'user',
+        source_id: meta.sourceId || '',
         accent: '#ffa094',
         created_at: Date.now(),
         track_ids: [],
       };
       state.userPlaylists.push(playlist);
+    } else if (meta.sourceId && !playlist.source_id) {
+      playlist.source_id = meta.sourceId;
     }
-    const existing = new Set(playlist.track_ids || []);
-    ids.forEach((id) => {
-      if (existing.has(id)) return;
-      playlist.track_ids.push(id);
-      existing.add(id);
-    });
-    created.push({ id: playlist.id, name: playlist.name, count: playlist.track_ids.length });
+    if (replaceExisting) {
+      const seen = new Set();
+      playlist.track_ids = ids.filter((id) => {
+        if (!id || seen.has(id)) return false;
+        seen.add(id);
+        return true;
+      });
+    } else {
+      const existing = new Set(playlist.track_ids || []);
+      ids.forEach((id) => {
+        if (existing.has(id)) return;
+        playlist.track_ids.push(id);
+        existing.add(id);
+      });
+    }
+    created.push({ id: playlist.id, name: playlist.name, count: playlist.track_ids.length, isLiked: false });
   });
   persistPlaylists();
   rebuildLibrary();
@@ -7623,6 +8820,7 @@ function commitImportedStreams() {
       artist: item.track.artist,
       playlist: item.playlist,
     })),
+    localLinked,
     errors: [],
     createdPlaylists: created,
   };
@@ -7630,7 +8828,7 @@ function commitImportedStreams() {
   state.import.progress = importProgressPayload('done', 'Playlists guardadas', usable.length, usable.length);
   renderImport();
   if (state.view.name === 'foryou' || state.view.name === 'library' || state.view.name === 'home') renderView();
-  toast(`<strong>${plural(usable.length, 'pista guardada', 'pistas guardadas')}</strong> para streamear · ${plural(created.length, 'playlist lista', 'playlists listas')}.`, 'check', 4800);
+  toast(`<strong>${plural(usable.length, 'pista guardada', 'pistas guardadas')}</strong> · ${plural(created.length, 'colección lista', 'colecciones listas')}.`, 'check', 4800);
 }
 
 async function startImportMatching() {
@@ -7640,18 +8838,27 @@ async function startImportMatching() {
   }
   if (state.import.matching || state.import.downloading) return;
   const playlists = selectedImportPlaylists();
-  const items = importBundleTracks(playlists);
+  const items = importBundleTracks(playlists, { useLocal: state.import.useLocalMatches !== false });
   if (!items.length) {
     toast('Selecciona al menos una playlist con canciones.', 'bell');
     return;
   }
+  const remoteItems = items.filter((item) => !(item.localMatch && state.import.useLocalMatches !== false));
   state.import.items = items;
   state.import.matches = [];
   state.import.selection = {};
+  if (!remoteItems.length) {
+    state.import.matching = false;
+    state.import.step = 'matches';
+    state.import.progress = importProgressPayload('match-done', 'Todas coinciden con tu biblioteca local', items.length, items.length);
+    renderImport();
+    toast('Todas las canciones seleccionadas ya están en tu carpeta local.', 'check', 4200);
+    return;
+  }
   state.import.matching = true;
   state.import.step = 'matches';
   state.import.error = '';
-  state.import.progress = importProgressPayload('match', 'Preparando la búsqueda en YouTube…', 0, items.length);
+  state.import.progress = importProgressPayload('match', 'Preparando la búsqueda en YouTube…', 0, remoteItems.length);
   renderImport();
   toast('Buscando coincidencias. Puedes guardar las playlists cuando quieras; el resto se resuelve al pulsar play.', 'search', 4200);
   try {
@@ -7665,20 +8872,20 @@ async function startImportMatching() {
       toast('Puedes guardar las playlists ahora. yt-dlp solo hace falta para adelantar las coincidencias.', 'youtube', 5600);
       return;
     }
-    const results = await inv('match_import_tracks', { tracks: items.map((item) => item.track) });
+    const results = await inv('match_import_tracks', { tracks: remoteItems.map((item) => item.track) });
     if (!state.import.matching || state.import.step !== 'matches') return;
     const normalized = (Array.isArray(results) ? results : []).map((match, index) => ({
       ...match,
-      track_id: match.track_id || items[index]?.key || '',
+      track_id: match.track_id || remoteItems[index]?.key || '',
     }));
     state.import.matches = normalized;
     state.import.selection = {};
     normalized.forEach((match) => {
       if (match.best?.url) state.import.selection[match.track_id] = match.best.url;
     });
-    state.import.progress = importProgressPayload('match-done', 'Búsqueda completada', items.length, items.length);
+    state.import.progress = importProgressPayload('match-done', 'Búsqueda completada', remoteItems.length, remoteItems.length);
     const found = normalized.filter((match) => match.best).length;
-    toast(`<strong>${plural(found, 'coincidencia propuesta', 'coincidencias propuestas')}</strong> de ${items.length}. Guarda las referencias para streamearlas.`, 'search', 4500);
+    toast(`<strong>${plural(found, 'coincidencia propuesta', 'coincidencias propuestas')}</strong> de ${remoteItems.length}. Guarda las referencias para streamearlas.`, 'search', 4500);
   } catch (error) {
     if (state.import.step !== 'matches') return;
     state.import.error = `No se pudo completar la búsqueda. ${error?.message || error || ''}`;
@@ -7718,6 +8925,31 @@ function handleImportMatchProgress(payload) {
 function handleImportChange(event) {
   const target = event.target;
   if (!(target instanceof Element)) return;
+  const spotifyPick = target.closest('[data-spotify-pick]');
+  if (spotifyPick) {
+    const id = spotifyPick.dataset.spotifyPick;
+    const set = new Set(state.spotify.selectedPlaylists || []);
+    if (spotifyPick.checked) set.add(id);
+    else set.delete(id);
+    state.spotify.selectedPlaylists = [...set];
+    rerenderImportPreserveScroll();
+    return;
+  }
+  const exportifyPick = target.closest('[data-exportify-pick]');
+  if (exportifyPick) {
+    const file = exportifyScan.files[Number(exportifyPick.dataset.exportifyPick)];
+    if (file) {
+      if (exportifyPick.checked) exportifyScan.selected.add(file.path);
+      else exportifyScan.selected.delete(file.path);
+      updateExportifyDownloadsDom();
+    }
+    return;
+  }
+  if (target.closest('[data-import-use-local]')) {
+    state.import.useLocalMatches = Boolean(target.checked);
+    rerenderImportPreserveScroll();
+    return;
+  }
   const playlist = target.closest('[data-import-playlist]');
   if (playlist) {
     const id = playlist.dataset.importPlaylist;
@@ -8085,7 +9317,61 @@ async function bindTauriEvents() {
     if (!handleLibraryResult(payload)) refreshLibrary({ quiet: true });
     ensureWallpaperThemes();
   });
-  onEvent('playback-ended', () => handleTrackEnded());
+  onEvent('playback-ended', (event) => {
+    const tid = event?.payload?.track_id;
+    if (!state.player.loading && (!tid || tid === state.player.trackId)) handleTrackEnded();
+  });
+  onEvent('playback-advanced', (event) => {
+    const payload = event?.payload || {};
+    const tid = String(payload.track_id || '');
+    const p = state.player;
+    if (!tid || p.loading || tid === p.trackId || !p.queue.length) return;
+    let nextIdx = p.index + 1;
+    if (nextIdx >= p.queue.length) {
+      if (p.repeat !== 'all') return;
+      nextIdx = 0;
+    }
+    if (p.queue[nextIdx] !== tid) return;
+    const nextTrackObj = trackFromId(tid);
+    if (!nextTrackObj) return;
+    recordTrackComplete(p.trackId);
+    p.index = nextIdx;
+    p.trackId = tid;
+    p.position = 0;
+    p.duration = Number(payload.duration) > 0 ? Number(payload.duration) : (nextTrackObj.duration || 0);
+    p.playing = true;
+    p.loading = false;
+    p.endedAt = 0;
+    queuedNextPair = '';
+    addRecent(tid);
+    recordPlayStart(tid);
+    resetProgressDomCache();
+    updatePlayerUI();
+    renderContext();
+    updatePlaybackClasses();
+    updateLyricsHighlight();
+    ensureLyrics(nextTrackObj);
+    if (wantsRadio(p.context)) fillRadioQueue(tid);
+    scheduleSessionSave();
+    prefetchUpcoming();
+  });
+  onEvent('exportify-captured', (event) => {
+    const payload = event?.payload || {};
+    const path = String(payload.path || '').trim();
+    if (!path) return;
+    const name = String(payload.name || 'exportify').trim();
+    exportifyScan.armedAt = 0;
+    exportifyScan.pending = '';
+    refreshExportifyDownloads();
+    if (!els.importModal || els.importModal.hidden || state.import.tab !== 'exportify') {
+      openImportModal('exportify');
+    }
+    if (!state.import.loading) {
+      importExportifyDownloads([path], { detected: true });
+    } else {
+      toast(`Descarga de Exportify lista: <strong>${esc(name)}</strong>.`, 'download', 4200);
+    }
+  });
   onEvent('playback-status', (event) => {
     const payload = event?.payload || {};
     if (payload.track_id && payload.track_id !== state.player.trackId) return;
@@ -8195,6 +9481,8 @@ function bindDragAndDrop() {
         p.index = currentId ? p.queue.indexOf(currentId) : p.index;
         if (p.unshuffled) p.unshuffled = p.queue.slice();
         queueDropAt = Date.now();
+        clearBackendNextQueue();
+        if (p.playing) prefetchUpcoming();
         renderContext();
       }
     } else if (state.ui.draggedTrack) {
@@ -8207,6 +9495,8 @@ function bindDragAndDrop() {
         p.queue.splice(insertAt, 0, trackId);
         if (p.unshuffled) p.unshuffled = p.queue.slice();
         queueDropAt = Date.now();
+        clearBackendNextQueue();
+        if (p.playing) prefetchUpcoming();
         renderContext();
         toast(`<strong>${esc(trackFromId(trackId)?.title || 'Canción')}</strong> colocada en la cola.`, 'queue');
       } else {
@@ -8302,7 +9592,9 @@ function bindUI() {
   els.settingsBody?.addEventListener('input', (event) => {
     handleProfileInput(event);
     handleSpotifyInput(event);
+    handleAudioSettingsEvent(event);
   });
+  els.settingsBody?.addEventListener('change', handleAudioSettingsEvent);
   els.settingsBody?.addEventListener('keydown', handleSpotifyKeydown);
   els.importBody?.addEventListener('change', handleImportChange);
   els.importBody?.addEventListener('input', handleImportInput);
@@ -8353,6 +9645,12 @@ function bindUI() {
     savePrefs();
     renderView();
   });
+  els.view?.addEventListener('input', (event) => {
+    const input = event.target instanceof Element ? event.target.closest('[data-playlist-filter]') : null;
+    if (!input) return;
+    state.ui.playlistFilter = input.value;
+    updatePlaylistFilterView(input.dataset.playlistId);
+  });
 
   bindProgressBar();
   bindVolumeBar();
@@ -8363,10 +9661,12 @@ function bindUI() {
   document.addEventListener('keydown', handleGlobalKeydown);
   window.addEventListener('resize', () => {
     closeMenus();
+    scheduleVirtualSync();
     if (window.innerWidth > 1260) els.scrim.classList.remove('is-visible');
   });
   els.mainScroll?.addEventListener('scroll', () => {
     if ((els.trackMenu && !els.trackMenu.hidden) || (els.addMenu && !els.addMenu.hidden)) closeMenus();
+    scheduleVirtualSync();
   }, { passive: true });
 }
 
@@ -8390,6 +9690,7 @@ function hydrateState() {
   if (prefs.accent === 'coral' && prefs.theme === 'nocturne') prefs.accent = 'cyan';
   prefs.accent = ACCENTS.some((a) => a.id === prefs.accent) ? prefs.accent : DEFAULT_PREFS.accent;
   prefs.motion = prefs.motion === 'reduced' ? 'reduced' : 'full';
+  prefs.performance = prefs.performance === 'eco' ? 'eco' : 'gpu';
   prefs.volume = clamp(Number(prefs.volume), 0, 1);
   if (!Number.isFinite(Number(prefs.volume))) prefs.volume = DEFAULT_PREFS.volume;
   prefs.contextTab = prefs.contextTab === 'lyrics' ? 'lyrics' : 'queue';
@@ -8401,6 +9702,7 @@ function hydrateState() {
 
   const likes = readStore(STORE.likes, []);
   state.likes = Array.isArray(likes) ? likes.filter((id) => typeof id === 'string') : [];
+  state.likesSet = new Set(state.likes);
 
   const streams = readStore(STORE.streams, []);
   state.stream.tracks = Array.isArray(streams)
@@ -8431,13 +9733,22 @@ function hydrateState() {
   state.signals = sanitizeSignals(signals);
 
   const storedProfile = readStore(STORE.profile, null);
-  state.profile = {
-    ...DEFAULT_PROFILE,
-    ...(storedProfile && typeof storedProfile === 'object' ? storedProfile : {}),
-    name: String(storedProfile?.name || DEFAULT_PROFILE.name).slice(0, 32),
-    handle: String(storedProfile?.handle || DEFAULT_PROFILE.handle).replace(/^@/, '').slice(0, 24),
-    avatar: typeof storedProfile?.avatar === 'string' ? storedProfile.avatar : '',
-  };
+  const legacyDefaultProfile = storedProfile
+    && !storedProfile.customized
+    && storedProfile.name === 'Davo'
+    && storedProfile.handle === 'davito_03'
+    && !storedProfile.avatar;
+  state.profile = legacyDefaultProfile
+    ? { ...DEFAULT_PROFILE }
+    : {
+        ...DEFAULT_PROFILE,
+        ...(storedProfile && typeof storedProfile === 'object' ? storedProfile : {}),
+        name: typeof storedProfile?.name === 'string' ? storedProfile.name.slice(0, 32) : DEFAULT_PROFILE.name,
+        handle: typeof storedProfile?.handle === 'string' ? storedProfile.handle.slice(0, 32) : DEFAULT_PROFILE.handle,
+        avatar: typeof storedProfile?.avatar === 'string' ? storedProfile.avatar : '',
+        avatarChar: typeof storedProfile?.avatarChar === 'string' ? [...storedProfile.avatarChar].slice(0, 2).join('') : '',
+        customized: Boolean(storedProfile?.customized),
+      };
 
   state.ui.librarySort = prefs.librarySort;
   state.player.volume = prefs.volume;
@@ -8539,6 +9850,7 @@ async function boot() {
       await refreshLibrary({ quiet: true });
       bindTauriEvents();
       bindNativeDragDrop();
+      ensureWallpaperThemes();
       await restoreSession();
     } else {
       await restoreSession();
@@ -8554,6 +9866,35 @@ async function boot() {
     toast(`No se pudo iniciar Davusic. ${esc(error?.message || error || '')}`, 'bell', 6000);
   }
 }
+
+function updatePlaylistFilterView(playlistId) {
+  const playlist = playlistId ? playlistById(playlistId) : (state.view.name === 'playlist' ? playlistById(state.view.params.id) : null);
+  const region = qs('.playlist-tracklist-region', els.view);
+  if (!playlist || !region) {
+    renderView();
+    return;
+  }
+  const tracks = (playlist.track_ids || []).map(trackFromId).filter(Boolean);
+  const filterText = String(state.ui.playlistFilter || '').trim();
+  const visibleTracks = filterPlaylistTracks(tracks, filterText);
+  region.innerHTML = playlistTracklistMarkup(tracks, visibleTracks, `playlist:${playlist.id}`, filterText);
+  scheduleVirtualSync();
+  const clearBtn = qs('[data-clear-playlist-filter]', els.view);
+  if (clearBtn) clearBtn.hidden = !filterText;
+  const countEl = qs('.playlist-filter-count', els.view);
+  if (countEl) countEl.textContent = filterText ? `${visibleTracks.length} de ${tracks.length}` : plural(tracks.length, 'pista', 'pistas');
+}
+
+function syncPageVisibility() {
+  const hidden = Boolean(document.hidden);
+  document.body.classList.toggle('is-page-hidden', hidden);
+  if (!hidden && state.ui.booted && state.player.trackId) {
+    updateProgressOnly();
+  }
+}
+
+document.addEventListener('visibilitychange', syncPageVisibility);
+syncPageVisibility();
 
 boot();
 

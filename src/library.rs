@@ -39,9 +39,7 @@ pub fn load_cache(paths: &Paths) -> LibrarySnapshot {
 }
 
 pub fn save_cache(paths: &Paths, library: &LibrarySnapshot) {
-    if let Ok(raw) = serde_json::to_string(library) {
-        let _ = fs::write(&paths.library_cache, raw);
-    }
+    let _ = paths::write_json_atomic(&paths.library_cache, library);
 }
 
 fn emit_progress(app: Option<&AppHandle>, done: usize, total: usize, current: &str) {
@@ -104,6 +102,18 @@ pub fn scan(
     app: Option<&AppHandle>,
     force: bool,
 ) -> LibrarySnapshot {
+    scan_with_cached(paths, config, None, app, force).0
+}
+
+/// Variante incremental que reutiliza una caché ya cargada en memoria e indica
+/// si el catálogo local cambió respecto a esa referencia.
+pub fn scan_with_cached(
+    paths: &Paths,
+    config: &Config,
+    preloaded: Option<LibrarySnapshot>,
+    app: Option<&AppHandle>,
+    force: bool,
+) -> (LibrarySnapshot, bool) {
     let mut files: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut folder_counts: HashMap<String, u64> = HashMap::new();
@@ -139,15 +149,18 @@ pub fn scan(
     let total = files.len();
     emit_progress(app, 0, total, "");
 
-    let mut known: HashMap<String, Track> = if force {
-        HashMap::new()
+    let previous = if force {
+        LibrarySnapshot::default()
     } else {
-        load_cache(paths)
-            .tracks
-            .into_iter()
-            .map(|track| (track.path.clone(), track))
-            .collect()
+        preloaded.unwrap_or_else(|| load_cache(paths))
     };
+    let prev_track_count = previous.tracks.len();
+    let prev_folders = previous.folders;
+    let mut known: HashMap<String, Track> = previous
+        .tracks
+        .into_iter()
+        .map(|track| (track.path.clone(), track))
+        .collect();
     // Cada archivo recibe su pista de la caché (si la hay) antes de repartir
     // el trabajo, para que los hilos no compitan por el mapa.
     let jobs: Vec<(PathBuf, Option<Track>)> = files
@@ -165,6 +178,7 @@ pub fn scan(
     };
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
+    let any_recomputed = std::sync::atomic::AtomicBool::new(false);
     let slots: parking_lot::Mutex<Vec<Option<Track>>> =
         parking_lot::Mutex::new((0..total).map(|_| None).collect());
     let workers = std::thread::available_parallelism()
@@ -181,14 +195,17 @@ pub fn scan(
                 };
                 let track = match cached {
                     Some(track) if still_valid(paths, track, path) => Some(track.clone()),
-                    _ => read_track(paths, path, &shared),
+                    _ => {
+                        any_recomputed.store(true, Ordering::Relaxed);
+                        read_track(paths, path, &shared)
+                    }
                 };
                 if track.is_some() {
                     slots.lock()[index] = track;
                 }
                 let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
                 // Un evento por archivo satura la interfaz en bibliotecas grandes.
-                if finished % 24 == 0 || finished == total {
+                if finished.is_multiple_of(24) || finished == total {
                     emit_progress(
                         app,
                         finished,
@@ -201,18 +218,14 @@ pub fn scan(
     });
     let mut tracks: Vec<Track> = slots.into_inner().into_iter().flatten().collect();
 
-    tracks.sort_by(|a, b| {
-        a.artist
-            .to_lowercase()
-            .cmp(&b.artist.to_lowercase())
-            .then(a.album.to_lowercase().cmp(&b.album.to_lowercase()))
-            .then(a.disc_number.unwrap_or(1).cmp(&b.disc_number.unwrap_or(1)))
-            .then(
-                a.track_number
-                    .unwrap_or(0)
-                    .cmp(&b.track_number.unwrap_or(0)),
-            )
-            .then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+    tracks.sort_by_cached_key(|t| {
+        (
+            t.artist.to_lowercase(),
+            t.album.to_lowercase(),
+            t.disc_number.unwrap_or(1),
+            t.track_number.unwrap_or(0),
+            t.title.to_lowercase(),
+        )
     });
 
     let mut albums: HashMap<String, AlbumAgg> = HashMap::new();
@@ -286,12 +299,7 @@ pub fn scan(
             agg.album
         })
         .collect();
-    album_list.sort_by(|a, b| {
-        a.artist
-            .to_lowercase()
-            .cmp(&b.artist.to_lowercase())
-            .then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-    });
+    album_list.sort_by_cached_key(|a| (a.artist.to_lowercase(), a.title.to_lowercase()));
 
     let mut artist_list: Vec<Artist> = artists
         .into_values()
@@ -301,9 +309,9 @@ pub fn scan(
             agg.artist
         })
         .collect();
-    artist_list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    artist_list.sort_by_cached_key(|a| a.name.to_lowercase());
 
-    let folders = config
+    let folders: Vec<FolderInfo> = config
         .folders
         .iter()
         .map(|raw| FolderInfo {
@@ -317,6 +325,15 @@ pub fn scan(
         })
         .collect();
 
+    let changed = force
+        || any_recomputed.load(Ordering::Relaxed)
+        || tracks.len() != prev_track_count
+        || folders.len() != prev_folders.len()
+        || folders
+            .iter()
+            .zip(prev_folders.iter())
+            .any(|(a, b)| a.path != b.path || a.track_count != b.track_count);
+
     if let Some(app) = app {
         let _ = app.emit(
             "library-scan-progress",
@@ -324,16 +341,19 @@ pub fn scan(
         );
         let _ = app.emit(
             "library-scan-finished",
-            serde_json::json!({ "tracks": tracks.len() }),
+            serde_json::json!({ "tracks": tracks.len(), "changed": changed }),
         );
     }
 
-    LibrarySnapshot {
-        tracks,
-        albums: album_list,
-        artists: artist_list,
-        folders,
-    }
+    (
+        LibrarySnapshot {
+            tracks,
+            albums: album_list,
+            artists: artist_list,
+            folders,
+        },
+        changed,
+    )
 }
 
 fn read_track(paths: &Paths, path: &Path, shared: &ScanShared) -> Option<Track> {
@@ -460,6 +480,8 @@ fn read_track(paths: &Paths, path: &Path, shared: &ScanShared) -> Option<Track> 
     let (cover_url, accent, accent2) = cover
         .map(|c| (c.url, c.accent, c.accent2))
         .unwrap_or_else(|| (String::new(), "#ffa094".to_string(), "#80e5d2".to_string()));
+    let (replay_gain_db, replay_gain_peak, replay_gain_album_db, replay_gain_album_peak) =
+        extract_replay_gain(tagged.as_ref());
 
     Some(Track {
         id,
@@ -485,6 +507,10 @@ fn read_track(paths: &Paths, path: &Path, shared: &ScanShared) -> Option<Track> 
         source: "local".into(),
         uri: String::new(),
         file_size,
+        replay_gain_db,
+        replay_gain_peak,
+        replay_gain_album_db,
+        replay_gain_album_peak,
     })
 }
 
@@ -564,22 +590,11 @@ fn store_image(paths: &Paths, bytes: &[u8], shared: &ScanShared) -> Option<Cover
     let name = format!("cover-{hash:016x}.jpg");
     let target = paths.covers.join(&name);
     if !target.is_file() {
-        let max = 900u32;
-        let resized = if image.width() > max || image.height() > max {
-            image.resize(max, max, image::imageops::FilterType::CatmullRom)
-        } else {
-            image
-        };
-        let rgb = resized.to_rgb8();
-        // Se escribe aparte y se renombra: otro hilo puede estar guardando la misma imagen.
-        let tmp = paths
-            .covers
-            .join(format!("{name}.{:?}.tmp", std::thread::current().id()));
-        if rgb.save_with_format(&tmp, image::ImageFormat::Jpeg).is_ok() {
-            let _ = fs::rename(&tmp, &target);
-        } else {
-            let _ = fs::remove_file(&tmp);
-        }
+        palette::save_jpeg_thumb_ref(&target, &image, 512, 84);
+    }
+    let small_target = paths.covers.join(format!("sm-{name}"));
+    if !small_target.is_file() {
+        palette::save_jpeg_thumb_ref(&small_target, &image, 128, 78);
     }
     let info = CoverInfo {
         url: paths.cover_url(&name),
@@ -590,15 +605,54 @@ fn store_image(paths: &Paths, bytes: &[u8], shared: &ScanShared) -> Option<Cover
     Some(info)
 }
 
-fn fold(value: &str) -> String {
-    value
+fn parse_rg_db(raw: &str) -> Option<f32> {
+    let cleaned = raw
         .trim()
-        .to_lowercase()
-        .replace('á', "a")
-        .replace('é', "e")
-        .replace('í', "i")
-        .replace('ó', "o")
-        .replace('ú', "u")
-        .replace('ü', "u")
-        .replace('ñ', "n")
+        .to_ascii_lowercase()
+        .replace("db", "")
+        .replace(',', ".");
+    let value: f32 = cleaned.trim().parse().ok()?;
+    if value.is_finite() {
+        Some(value.clamp(-24.0, 18.0))
+    } else {
+        None
+    }
+}
+
+fn parse_rg_peak(raw: &str) -> Option<f32> {
+    let cleaned = raw.trim().replace(',', ".");
+    let value: f32 = cleaned.trim().parse().ok()?;
+    if value.is_finite() && value > 0.0 {
+        Some(value.clamp(0.01, 2.0))
+    } else {
+        None
+    }
+}
+
+fn extract_replay_gain(
+    tagged: Option<&lofty::file::TaggedFile>,
+) -> (Option<f32>, Option<f32>, Option<f32>, Option<f32>) {
+    let Some(file) = tagged else {
+        return (None, None, None, None);
+    };
+    let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) else {
+        return (None, None, None, None);
+    };
+    let track_gain = tag
+        .get_string(lofty::tag::ItemKey::ReplayGainTrackGain)
+        .and_then(parse_rg_db);
+    let track_peak = tag
+        .get_string(lofty::tag::ItemKey::ReplayGainTrackPeak)
+        .and_then(parse_rg_peak);
+    let album_gain = tag
+        .get_string(lofty::tag::ItemKey::ReplayGainAlbumGain)
+        .and_then(parse_rg_db);
+    let album_peak = tag
+        .get_string(lofty::tag::ItemKey::ReplayGainAlbumPeak)
+        .and_then(parse_rg_peak);
+    (track_gain, track_peak, album_gain, album_peak)
+}
+
+fn fold(value: &str) -> String {
+    paths::fold_text(value)
 }

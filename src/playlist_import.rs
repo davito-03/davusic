@@ -138,6 +138,21 @@ pub fn save_exportify_csv(path: &Path, playlist: &ExportPlaylist) -> Result<(), 
     write_exportify_csv(path, playlist)
 }
 
+fn playlist_name_from_stem(stem: &str) -> String {
+    let cleaned: String = stem
+        .replace('_', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        "Playlist importada".into()
+    } else if is_liked_collection_name(&cleaned) {
+        "Me gusta".into()
+    } else {
+        cleaned
+    }
+}
+
 pub fn parse_file(path: &Path) -> Result<ImportBundle, String> {
     if !path.is_file() {
         return Err(format!("No existe el archivo: {}", path.display()));
@@ -148,11 +163,11 @@ pub fn parse_file(path: &Path) -> Result<ImportBundle, String> {
         .unwrap_or("")
         .to_ascii_lowercase();
     // Exportify nombra cada CSV con el nombre de la playlist y guiones bajos.
-    let name = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("Playlist importada")
-        .replace('_', " ");
+    let name = playlist_name_from_stem(
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Playlist importada"),
+    );
     let mut bundle = if extension == "zip" {
         parse_zip(path)?
     } else {
@@ -161,7 +176,7 @@ pub fn parse_file(path: &Path) -> Result<ImportBundle, String> {
         let content = String::from_utf8_lossy(&bytes);
         let playlists = match extension.as_str() {
             "json" => parse_json(&content, &name, &name),
-            "csv" => parse_csv(&content, &name, &name),
+            "csv" | "tsv" => parse_csv(&content, &name, &name),
             _ => parse_text(&content, &name),
         };
         ImportBundle {
@@ -223,7 +238,8 @@ fn is_exportify_header(bytes: &[u8]) -> bool {
         .next()
         .unwrap_or("")
         .to_lowercase();
-    first.contains("track uri") && first.contains("track name")
+    (first.contains("track uri") || first.contains("spotify track uri"))
+        && first.contains("track name")
 }
 
 fn is_exportify_file(path: &Path) -> bool {
@@ -258,7 +274,7 @@ fn is_exportify_file(path: &Path) -> bool {
                     return true;
                 }
                 checked += 1;
-                if checked >= 3 {
+                if checked >= 5 {
                     break;
                 }
             }
@@ -268,26 +284,58 @@ fn is_exportify_file(path: &Path) -> bool {
     }
 }
 
-/// Resultado ya calculado por archivo: (modificación, tamaño) → (playlists, pistas).
-type DownloadCache = HashMap<std::path::PathBuf, (u64, u64, Option<(u32, u32)>)>;
+#[derive(Clone, Debug)]
+struct ExportifyMeta {
+    playlists: u32,
+    tracks: u32,
+    kind: String,
+    playlist_names: Vec<String>,
+    has_liked: bool,
+}
+
+/// Resultado ya calculado por archivo: (modificación, tamaño) → metadatos resumidos.
+type DownloadCache = HashMap<std::path::PathBuf, (u64, u64, Option<ExportifyMeta>)>;
 static DOWNLOAD_CACHE: parking_lot::Mutex<Option<DownloadCache>> = parking_lot::Mutex::new(None);
 
-/// Busca en una carpeta (normalmente Descargas) los CSV y ZIP de Exportify
-/// más recientes. Es barato de repetir: cada archivo solo se analiza una vez
-/// mientras no cambie, y las descargas a medias se ignoran hasta completarse.
-pub fn find_exportify_downloads(folder: &Path) -> ExportifyDownloads {
-    const MAX_CANDIDATES: usize = 40;
-    const MAX_RESULTS: usize = 8;
-    let mut out = ExportifyDownloads {
-        folder: folder.to_string_lossy().to_string(),
-        files: Vec::new(),
-    };
+fn is_liked_collection_name(name: &str) -> bool {
+    let folded = paths::fold_text(name);
+    matches!(
+        folded.as_str(),
+        "liked songs"
+            | "liked"
+            | "liked music"
+            | "me gusta"
+            | "canciones que te gustan"
+            | "musica que te gusta"
+            | "me gusta · spotify"
+    ) || folded.starts_with("me gusta")
+        || folded.contains("liked songs")
+}
+
+fn collect_exportify_candidates(
+    folder: &Path,
+    depth: usize,
+    out: &mut Vec<(u64, u64, std::path::PathBuf)>,
+) {
     let Ok(entries) = fs::read_dir(folder) else {
-        return out;
+        return;
     };
-    let mut candidates: Vec<(u64, u64, std::path::PathBuf)> = Vec::new();
+    let mut subdirs: Vec<std::path::PathBuf> = Vec::new();
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_dir() {
+            if depth == 0 {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !name.starts_with('.') && !name.eq_ignore_ascii_case("__MACOSX") {
+                    subdirs.push(path);
+                }
+            }
+            continue;
+        }
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_PLAYLIST_FILE {
+            continue;
+        }
         let extension = path
             .extension()
             .and_then(|e| e.to_str())
@@ -296,41 +344,93 @@ pub fn find_exportify_downloads(folder: &Path) -> ExportifyDownloads {
         if !matches!(extension.as_str(), "csv" | "zip") {
             continue;
         }
-        let Ok(meta) = entry.metadata() else { continue };
-        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_PLAYLIST_FILE {
-            continue;
-        }
         let modified = meta
             .modified()
             .ok()
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|duration| duration.as_secs())
             .unwrap_or(0);
-        candidates.push((modified, meta.len(), path));
+        out.push((modified, meta.len(), path));
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    if depth == 0 {
+        for dir in subdirs.into_iter().take(16) {
+            collect_exportify_candidates(&dir, 1, out);
+        }
+    }
+}
+
+/// Busca en una carpeta (normalmente Descargas, incluyendo subcarpetas de
+/// primer nivel por si se descomprimió el ZIP) y opcionalmente en el buzón interno
+/// de Exportify los CSV y ZIP más recientes. Cada archivo solo se analiza una vez
+/// mientras no cambie.
+pub fn find_exportify_downloads_with_inbox(
+    folder: &Path,
+    inbox: Option<&Path>,
+    custom_folder: bool,
+) -> ExportifyDownloads {
+    const MAX_CANDIDATES: usize = 60;
+    const MAX_RESULTS: usize = 12;
+    let mut out = ExportifyDownloads {
+        folder: folder.to_string_lossy().to_string(),
+        custom_folder,
+        files: Vec::new(),
+    };
+    let mut candidates: Vec<(u64, u64, std::path::PathBuf)> = Vec::new();
+    if let Some(inbox_dir) = inbox.filter(|p| p.is_dir()) {
+        collect_exportify_candidates(inbox_dir, 0, &mut candidates);
+    }
+    if folder.is_dir() && inbox.map(|p| p != folder).unwrap_or(true) {
+        collect_exportify_candidates(folder, 0, &mut candidates);
+    }
+    if candidates.is_empty() {
+        return out;
+    }
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut seen_paths = std::collections::HashSet::new();
+    candidates.retain(|(_, _, p)| seen_paths.insert(p.clone()));
     candidates.truncate(MAX_CANDIDATES);
 
     let mut guard = DOWNLOAD_CACHE.lock();
     let cache = guard.get_or_insert_with(HashMap::new);
     cache.retain(|path, _| candidates.iter().any(|(_, _, candidate)| candidate == path));
     for (modified, size, path) in candidates {
-        let counts = match cache.get(&path) {
-            Some((m, s, counts)) if *m == modified && *s == size => *counts,
+        let meta = match cache.get(&path) {
+            Some((m, s, meta)) if *m == modified && *s == size => meta.clone(),
             _ => {
-                let counts = if is_exportify_file(&path) {
+                let meta = if is_exportify_file(&path) {
                     parse_file(&path).ok().map(|bundle| {
                         let tracks: usize = bundle.playlists.iter().map(|p| p.tracks.len()).sum();
-                        (bundle.playlists.len() as u32, tracks as u32)
+                        let kind = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("csv")
+                            .to_ascii_lowercase();
+                        let has_liked = bundle
+                            .playlists
+                            .iter()
+                            .any(|p| p.source_id == "liked" || is_liked_collection_name(&p.name));
+                        let playlist_names = bundle
+                            .playlists
+                            .iter()
+                            .take(4)
+                            .map(|p| p.name.clone())
+                            .collect();
+                        ExportifyMeta {
+                            playlists: bundle.playlists.len() as u32,
+                            tracks: tracks as u32,
+                            kind,
+                            playlist_names,
+                            has_liked,
+                        }
                     })
                 } else {
                     None
                 };
-                cache.insert(path.clone(), (modified, size, counts));
-                counts
+                cache.insert(path.clone(), (modified, size, meta.clone()));
+                meta
             }
         };
-        let Some((playlists, tracks)) = counts else {
+        let Some(meta) = meta else {
             continue;
         };
         out.files.push(ExportifyDownload {
@@ -341,8 +441,11 @@ pub fn find_exportify_downloads(folder: &Path) -> ExportifyDownloads {
             path: path.to_string_lossy().to_string(),
             modified,
             size,
-            playlists,
-            tracks,
+            playlists: meta.playlists,
+            tracks: meta.tracks,
+            kind: meta.kind,
+            playlist_names: meta.playlist_names,
+            has_liked: meta.has_liked,
         });
         if out.files.len() >= MAX_RESULTS {
             break;
@@ -397,11 +500,12 @@ fn parse_zip(path: &Path) -> Result<ImportBundle, String> {
             continue;
         }
         let content = String::from_utf8_lossy(&bytes);
-        let default_name = Path::new(&entry_name)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Playlist")
-            .replace('_', " ");
+        let default_name = playlist_name_from_stem(
+            Path::new(&entry_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Playlist"),
+        );
         let mut parsed = match ext.as_str() {
             "json" => parse_json(&content, &default_name, &entry_name),
             "csv" | "tsv" => parse_csv(&content, &default_name, &entry_name),
@@ -469,6 +573,9 @@ pub(crate) fn finish(mut bundle: ImportBundle) -> Result<ImportBundle, String> {
         if playlist.name.is_empty() {
             playlist.name = "Playlist importada".into();
         }
+        if playlist.source_id.is_empty() && is_liked_collection_name(&playlist.name) {
+            playlist.source_id = "liked".into();
+        }
         let mut unique_name = playlist.name.clone();
         let mut counter = 2;
         while !seen_playlists.insert(unique_name.to_lowercase()) {
@@ -480,11 +587,29 @@ pub(crate) fn finish(mut bundle: ImportBundle) -> Result<ImportBundle, String> {
             "imported-{:016x}",
             paths::stable_hash(&format!("{}|{}", playlist.source, playlist.name))
         );
+        if playlist.cover.is_empty() {
+            if let Some(cover) = tracks
+                .iter()
+                .find(|t| !t.cover.is_empty())
+                .map(|t| t.cover.clone())
+            {
+                playlist.cover = cover;
+            }
+        }
         playlist.tracks = tracks;
         out.push(playlist);
     }
     if out.is_empty() {
         return Err("La importación no contenía canciones con título.".into());
+    }
+    if bundle.cover.is_empty() {
+        if let Some(cover) = out
+            .iter()
+            .find(|p| !p.cover.is_empty())
+            .map(|p| p.cover.clone())
+        {
+            bundle.cover = cover;
+        }
     }
     bundle.playlists = out;
     Ok(bundle)
@@ -649,6 +774,16 @@ fn parse_csv(content: &str, default_name: &str, filename: &str) -> Vec<ImportedP
     ];
 
     let cover_aliases = ["album image url", "image url", "cover url", "artwork url"];
+    let release_aliases = [
+        "album release date",
+        "release date",
+        "year",
+        "fecha de lanzamiento",
+    ];
+    let genre_aliases = ["genres", "genre", "artist genres", "genero"];
+    let track_num_aliases = ["track number", "track no", "numero de pista"];
+    let disc_num_aliases = ["disc number", "disc no", "numero de disco"];
+    let isrc_aliases = ["isrc"];
 
     let first = &records[0];
     let cover_idx = find_column(first, &cover_aliases);
@@ -658,6 +793,11 @@ fn parse_csv(content: &str, default_name: &str, filename: &str) -> Vec<ImportedP
     let artist_idx = find_column_excluding(first, &artist_aliases, &[playlist_idx, title_idx]);
     let album_idx = find_column_excluding(first, &album_aliases, &[playlist_idx, title_idx]);
     let duration_idx = find_column(first, &duration_aliases);
+    let release_idx = find_column(first, &release_aliases);
+    let genre_idx = find_column(first, &genre_aliases);
+    let track_num_idx = find_column(first, &track_num_aliases);
+    let disc_num_idx = find_column(first, &disc_num_aliases);
+    let isrc_idx = find_column(first, &isrc_aliases);
     let has_header =
         title_idx.is_some() || (artist_idx.is_some() && album_idx.is_some()) || uri_idx.is_some();
     let title_idx = title_idx.or(if has_header { None } else { Some(0) });
@@ -671,6 +811,14 @@ fn parse_csv(content: &str, default_name: &str, filename: &str) -> Vec<ImportedP
     let mut groups: Vec<(String, Vec<ImportedTrack>)> = Vec::new();
     let mut group_index: HashMap<String, usize> = HashMap::new();
     for fields in records.iter().skip(data_start) {
+        let mut uri = uri_idx
+            .and_then(|idx| fields.get(idx))
+            .cloned()
+            .unwrap_or_default();
+        let lower_uri = uri.to_ascii_lowercase();
+        if lower_uri.starts_with("spotify:episode:") || lower_uri.starts_with("spotify:show:") {
+            continue;
+        }
         let mut title = title_idx
             .and_then(|idx| fields.get(idx))
             .cloned()
@@ -678,23 +826,56 @@ fn parse_csv(content: &str, default_name: &str, filename: &str) -> Vec<ImportedP
         if fold_header(&title) == "track name" || fold_header(&title) == "title" {
             continue;
         }
-        let artist = artist_idx
+        let mut artist = artist_idx
             .and_then(|idx| fields.get(idx))
             .cloned()
             .unwrap_or_default()
             .replace("; ", ", ");
-        let album = album_idx
+        let mut album = album_idx
             .and_then(|idx| fields.get(idx))
             .cloned()
             .unwrap_or_default();
-        let duration = duration_idx
+        let mut duration = duration_idx
             .and_then(|idx| fields.get(idx))
             .and_then(|value| parse_duration(value, ms_header))
             .unwrap_or(0.0);
-        let mut uri = uri_idx
-            .and_then(|idx| fields.get(idx))
-            .cloned()
-            .unwrap_or_default();
+
+        if lower_uri.starts_with("spotify:local:") {
+            let parts: Vec<&str> = uri.split(':').collect();
+            if parts.len() >= 5 {
+                if artist.is_empty() {
+                    artist = paths::percent_decode(parts[2])
+                        .replace('+', " ")
+                        .trim()
+                        .to_string();
+                }
+                if album.is_empty() {
+                    album = paths::percent_decode(parts[3])
+                        .replace('+', " ")
+                        .trim()
+                        .to_string();
+                }
+                if title.is_empty() {
+                    title = paths::percent_decode(parts[4])
+                        .replace('+', " ")
+                        .trim()
+                        .to_string();
+                }
+                if duration <= 0.0 {
+                    if let Some(secs) = parts.get(5).and_then(|s| s.parse::<f64>().ok()) {
+                        duration = secs;
+                    }
+                }
+            }
+        }
+
+        let spotify_uri = if lower_uri.starts_with("spotify:track:")
+            || lower_uri.contains("open.spotify.com/track/")
+        {
+            uri.clone()
+        } else {
+            String::new()
+        };
         if let Some(url) = crate::youtube::canonical_watch_url(&uri) {
             uri = url;
         }
@@ -715,6 +896,28 @@ fn parse_csv(content: &str, default_name: &str, filename: &str) -> Vec<ImportedP
             .filter(|url| url.starts_with("https://"))
             .cloned()
             .unwrap_or_default();
+        let year = release_idx
+            .and_then(|idx| fields.get(idx))
+            .and_then(|raw| raw.trim().get(..4))
+            .and_then(|y| y.parse::<u32>().ok())
+            .filter(|y| (1900..=2100).contains(y));
+        let genre = genre_idx
+            .and_then(|idx| fields.get(idx))
+            .map(|raw| raw.split(',').next().unwrap_or("").trim().to_string())
+            .unwrap_or_default();
+        let track_number = track_num_idx
+            .and_then(|idx| fields.get(idx))
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+            .filter(|n| *n > 0);
+        let disc_number = disc_num_idx
+            .and_then(|idx| fields.get(idx))
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+            .filter(|n| *n > 0);
+        let isrc = isrc_idx
+            .and_then(|idx| fields.get(idx))
+            .map(|raw| raw.trim().to_string())
+            .unwrap_or_default();
+
         let track = ImportedTrack {
             id: String::new(),
             title,
@@ -723,6 +926,12 @@ fn parse_csv(content: &str, default_name: &str, filename: &str) -> Vec<ImportedP
             duration,
             uri,
             cover,
+            year,
+            genre,
+            track_number,
+            disc_number,
+            isrc,
+            spotify_uri,
         };
         match group_index.get(&group_name) {
             Some(index) => groups[*index].1.push(track),
@@ -735,12 +944,22 @@ fn parse_csv(content: &str, default_name: &str, filename: &str) -> Vec<ImportedP
 
     groups
         .into_iter()
-        .map(|(name, tracks)| ImportedPlaylist {
-            id: String::new(),
-            name,
-            description: String::new(),
-            source: source.clone(),
-            tracks,
+        .map(|(name, tracks)| {
+            let source_id = if is_liked_collection_name(&name) {
+                "liked".to_string()
+            } else {
+                String::new()
+            };
+            ImportedPlaylist {
+                id: String::new(),
+                name,
+                description: String::new(),
+                source: source.clone(),
+                source_id,
+                cover: String::new(),
+                partial: false,
+                tracks,
+            }
         })
         .filter(|playlist| !playlist.tracks.is_empty())
         .collect()
@@ -880,6 +1099,7 @@ fn parse_text(content: &str, default_name: &str) -> Vec<ImportedPlaylist> {
                 duration: pending_duration.max(0.0),
                 uri: String::new(),
                 cover: String::new(),
+                ..Default::default()
             },
         );
         pending_duration = 0.0;
@@ -893,6 +1113,7 @@ fn parse_text(content: &str, default_name: &str) -> Vec<ImportedPlaylist> {
             description: String::new(),
             source: source.clone(),
             tracks,
+            ..Default::default()
         })
         .filter(|playlist| !playlist.tracks.is_empty())
         .collect()
@@ -984,6 +1205,7 @@ fn parse_json(content: &str, default_name: &str, filename: &str) -> Vec<Imported
                 description: String::new(),
                 source: detect_source(content, filename),
                 tracks,
+                ..Default::default()
             });
         }
     }
@@ -1010,6 +1232,7 @@ fn collect_json_playlists(value: &Value, default_name: &str, out: &mut Vec<Impor
                         description: String::new(),
                         source: "import".into(),
                         tracks,
+                        ..Default::default()
                     });
                 }
             }
@@ -1031,6 +1254,7 @@ fn collect_json_playlists(value: &Value, default_name: &str, out: &mut Vec<Impor
                             description: String::new(),
                             source: "import".into(),
                             tracks,
+                            ..Default::default()
                         });
                     }
                 }
@@ -1078,6 +1302,7 @@ fn parse_json_playlist(value: &Value, default_name: &str) -> Option<ImportedPlay
         description,
         source: "import".into(),
         tracks,
+        ..Default::default()
     })
 }
 
@@ -1152,6 +1377,13 @@ fn json_track_list(value: &Value) -> Option<Vec<ImportedTrack>> {
         let cover = json_string(object, &["cover", "image", "thumbnail", "albumImageUrl"])
             .filter(|url| url.starts_with("https://"))
             .unwrap_or_default();
+        let spotify_uri = if uri.to_ascii_lowercase().starts_with("spotify:track:")
+            || uri.to_ascii_lowercase().contains("open.spotify.com/track/")
+        {
+            uri.clone()
+        } else {
+            String::new()
+        };
         tracks.push(ImportedTrack {
             id: String::new(),
             title,
@@ -1160,6 +1392,8 @@ fn json_track_list(value: &Value) -> Option<Vec<ImportedTrack>> {
             duration,
             uri,
             cover,
+            spotify_uri,
+            ..Default::default()
         });
     }
     Some(tracks)
@@ -1236,18 +1470,74 @@ fn json_artist(value: &Value) -> String {
 
 // ---------- Spotify (enlace público) ----------
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpotifyResource {
+    Playlist(String),
+    Album(String),
+    Track(String),
+}
+
+impl SpotifyResource {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Playlist(_) => "playlist",
+            Self::Album(_) => "album",
+            Self::Track(_) => "track",
+        }
+    }
+
+    fn id(&self) -> &str {
+        match self {
+            Self::Playlist(id) | Self::Album(id) | Self::Track(id) => id,
+        }
+    }
+}
+
+pub fn resolve_spotify_short_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.contains("spotify.link/") || lower.contains("spotify.app.link/")) {
+        return trimmed.to_string();
+    }
+    let Ok(client) = crate::net::browser_client() else {
+        return trimmed.to_string();
+    };
+    client
+        .get(trimmed)
+        .send()
+        .map(|resp| resp.url().to_string())
+        .unwrap_or_else(|_| trimmed.to_string())
+}
+
 pub fn spotify_from_url(url: &str) -> Result<ImportBundle, String> {
-    let id = extract_spotify_playlist_id(url)
-        .ok_or_else(|| "No reconozco ese enlace de playlist de Spotify.".to_string())?;
-    let playlist = spotify_public_playlist(&id)?;
+    let resolved = resolve_spotify_short_url(url);
+    let resource = extract_spotify_resource(&resolved).ok_or_else(|| {
+        "No reconozco ese enlace de Spotify. Pega una playlist, un álbum o una canción.".to_string()
+    })?;
+    let playlist = spotify_public_resource(&resource)?;
     let visible = playlist.tracks.len();
+    let warning = match &resource {
+        SpotifyResource::Playlist(_) => format!(
+            "Spotify muestra {visible} pistas en su reproductor público. Si la playlist tiene más, conecta tu cuenta o importa su ZIP de Exportify."
+        ),
+        SpotifyResource::Album(_) => format!(
+            "Álbum leído desde la vista pública de Spotify ({visible} pistas). Si falta alguna pista en álbumes largos, usa Exportify."
+        ),
+        SpotifyResource::Track(_) => {
+            "Canción leída desde el enlace de Spotify. Al reproducirla se buscará en YouTube."
+                .to_string()
+        }
+    };
+    let cover = playlist.cover.clone();
     let bundle = ImportBundle {
         playlists: vec![playlist],
-        warnings: vec![format!(
-            "Spotify muestra {visible} pistas en su reproductor público. Si la playlist tiene más, conecta tu cuenta o importa su ZIP de Exportify."
-        )],
-        origin: format!("https://open.spotify.com/playlist/{id}"),
-        ..Default::default()
+        warnings: vec![warning],
+        origin: format!(
+            "https://open.spotify.com/{}/{}",
+            resource.kind(),
+            resource.id()
+        ),
+        cover,
     };
     finish(bundle)
 }
@@ -1255,13 +1545,14 @@ pub fn spotify_from_url(url: &str) -> Result<ImportBundle, String> {
 /// Lee lo que el reproductor público incrustable de Spotify enseña de una
 /// playlist: sin sesión, pero limitado a las primeras pistas y sin álbum.
 pub(crate) fn spotify_public_playlist(id: &str) -> Result<ImportedPlaylist, String> {
-    let embed = format!("https://open.spotify.com/embed/playlist/{id}");
-    let client = crate::net::blocking_client_builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .user_agent(
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122 Safari/537.36",
-        )
-        .build()
+    spotify_public_resource(&SpotifyResource::Playlist(id.to_string()))
+}
+
+fn spotify_public_resource(resource: &SpotifyResource) -> Result<ImportedPlaylist, String> {
+    let kind = resource.kind();
+    let id = resource.id();
+    let embed = format!("https://open.spotify.com/embed/{kind}/{id}");
+    let client = crate::net::browser_client()
         .map_err(|error| format!("No se pudo preparar la consulta a Spotify: {error}"))?;
     let response = client
         .get(&embed)
@@ -1273,7 +1564,30 @@ pub(crate) fn spotify_public_playlist(id: &str) -> Result<ImportedPlaylist, Stri
     let html = response
         .text()
         .map_err(|error| format!("No se pudo leer la respuesta de Spotify: {error}"))?;
-    parse_spotify_embed(&html)
+    let mut playlist = parse_spotify_embed(&html)?;
+    playlist.source_id = id.to_string();
+    if matches!(resource, SpotifyResource::Playlist(_)) && playlist.tracks.len() >= 95 {
+        playlist.partial = true;
+    }
+    Ok(playlist)
+}
+
+fn embed_cover_url(entity: &Value) -> String {
+    let candidates = [
+        entity.pointer("/coverArt/sources/0/url"),
+        entity.pointer("/coverArt/sources/1/url"),
+        entity.pointer("/visualIdentity/image/0/url"),
+        entity.pointer("/images/0/url"),
+    ];
+    for candidate in candidates {
+        if let Some(url) = candidate
+            .and_then(Value::as_str)
+            .filter(|url| url.starts_with("https://"))
+        {
+            return url.to_string();
+        }
+    }
+    String::new()
 }
 
 fn parse_spotify_embed(html: &str) -> Result<ImportedPlaylist, String> {
@@ -1284,63 +1598,125 @@ fn parse_spotify_embed(html: &str) -> Result<ImportedPlaylist, String> {
     let start = html
         .find(marker)
         .map(|index| index + marker.len())
-        .ok_or_else(|| "Spotify no devolvió datos legibles para esta playlist.".to_string())?;
+        .ok_or_else(|| "Spotify no devolvió datos legibles para este enlace.".to_string())?;
     let end = html[start..]
         .find("</script>")
         .map(|index| start + index)
         .ok_or_else(|| "La respuesta de Spotify está incompleta.".to_string())?;
     let data: Value = serde_json::from_str(&html[start..end])
-        .map_err(|_| "No se pudo interpretar la playlist pública de Spotify.".to_string())?;
+        .map_err(|_| "No se pudo interpretar la respuesta pública de Spotify.".to_string())?;
 
     let entity = find_key(&data, "entity").unwrap_or(&data);
+    let cover = embed_cover_url(entity);
     let name = ["name", "title"]
         .iter()
         .find_map(|key| entity.get(*key).and_then(Value::as_str))
         .unwrap_or("Playlist de Spotify")
         .to_string();
-    let track_list = find_key(entity, "trackList")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            "Spotify no muestra las pistas de esta playlist. Exporta el ZIP con Exportify."
-                .to_string()
-        })?;
+    let entity_type = entity
+        .get("type")
+        .or_else(|| entity.get("entityType"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
     let mut tracks = Vec::new();
-    for item in track_list {
-        if item.get("entityType").and_then(Value::as_str) == Some("episode") {
-            continue;
+    if let Some(track_list) = find_key(entity, "trackList").and_then(Value::as_array) {
+        let album_fallback = if entity_type == "album" {
+            name.clone()
+        } else {
+            String::new()
+        };
+        for item in track_list {
+            if item.get("entityType").and_then(Value::as_str) == Some("episode") {
+                continue;
+            }
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if title.is_empty() {
+                continue;
+            }
+            let artist = item
+                .get("subtitle")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                // El reproductor separa los artistas con espacios duros.
+                .replace('\u{a0}', " ")
+                .trim()
+                .to_string();
+            let duration_ms = item.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
+            let uri = item
+                .get("uri")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let spotify_uri = uri.clone();
+            tracks.push(ImportedTrack {
+                id: String::new(),
+                title,
+                artist,
+                album: album_fallback.clone(),
+                duration: duration_ms / 1000.0,
+                uri,
+                cover: if entity_type == "album" {
+                    cover.clone()
+                } else {
+                    String::new()
+                },
+                spotify_uri,
+                ..Default::default()
+            });
         }
-        let title = item
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("")
+    } else if entity_type == "track" {
+        let title = name.trim().to_string();
+        let artist = entity
+            .get("artists")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|a| a.get("name").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .or_else(|| {
+                entity
+                    .get("subtitle")
+                    .and_then(Value::as_str)
+                    .map(|s| s.replace('\u{a0}', " "))
+            })
+            .unwrap_or_default()
             .trim()
             .to_string();
-        if title.is_empty() {
-            continue;
-        }
-        let artist = item
-            .get("subtitle")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            // El reproductor separa los artistas con espacios duros.
-            .replace('\u{a0}', " ")
-            .trim()
-            .to_string();
-        let duration_ms = item.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
-        let uri = item
+        let duration_ms = entity
+            .get("duration")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let uri = entity
             .get("uri")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        tracks.push(ImportedTrack {
-            id: String::new(),
-            title,
-            artist,
-            album: String::new(),
-            duration: duration_ms / 1000.0,
-            uri,
-            cover: String::new(),
-        });
+        if !title.is_empty() {
+            tracks.push(ImportedTrack {
+                id: String::new(),
+                title,
+                artist,
+                album: String::new(),
+                duration: duration_ms / 1000.0,
+                spotify_uri: uri.clone(),
+                uri,
+                cover: cover.clone(),
+                ..Default::default()
+            });
+        }
+    } else {
+        return Err(
+            "Spotify no muestra las pistas de este enlace. Exporta el ZIP con Exportify.".into(),
+        );
     }
     if tracks.is_empty() {
         return Err(
@@ -1353,30 +1729,72 @@ fn parse_spotify_embed(html: &str) -> Result<ImportedPlaylist, String> {
         name,
         description: "Importada desde un enlace público de Spotify.".into(),
         source: "spotify".into(),
+        source_id: String::new(),
+        cover,
+        partial: false,
         tracks,
     })
 }
 
-pub(crate) fn extract_spotify_playlist_id(url: &str) -> Option<String> {
-    if let Some(rest) = url.trim().strip_prefix("spotify:playlist:") {
-        let id: String = rest
-            .chars()
-            .take_while(|ch| ch.is_ascii_alphanumeric())
-            .collect();
-        if id.len() >= 10 {
-            return Some(id);
+pub(crate) fn extract_spotify_resource(url: &str) -> Option<SpotifyResource> {
+    let trimmed = url.trim();
+    for (prefix, ctor) in [
+        (
+            "spotify:playlist:",
+            SpotifyResource::Playlist as fn(String) -> SpotifyResource,
+        ),
+        (
+            "spotify:album:",
+            SpotifyResource::Album as fn(String) -> SpotifyResource,
+        ),
+        (
+            "spotify:track:",
+            SpotifyResource::Track as fn(String) -> SpotifyResource,
+        ),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let id: String = rest
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric())
+                .collect();
+            if id.len() >= 10 {
+                return Some(ctor(id));
+            }
         }
     }
-    let marker = "/playlist/";
-    let index = url.find(marker)? + marker.len();
-    let id: String = url[index..]
-        .chars()
-        .take_while(|ch| ch.is_ascii_alphanumeric())
-        .collect();
-    if id.len() >= 10 {
-        Some(id)
-    } else {
-        None
+    for (marker, ctor) in [
+        (
+            "/playlist/",
+            SpotifyResource::Playlist as fn(String) -> SpotifyResource,
+        ),
+        (
+            "/album/",
+            SpotifyResource::Album as fn(String) -> SpotifyResource,
+        ),
+        (
+            "/track/",
+            SpotifyResource::Track as fn(String) -> SpotifyResource,
+        ),
+    ] {
+        if let Some(pos) = trimmed.find(marker) {
+            let index = pos + marker.len();
+            let id: String = trimmed[index..]
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric())
+                .collect();
+            if id.len() >= 10 {
+                return Some(ctor(id));
+            }
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
+pub(crate) fn extract_spotify_playlist_id(url: &str) -> Option<String> {
+    match extract_spotify_resource(url) {
+        Some(SpotifyResource::Playlist(id)) => Some(id),
+        _ => None,
     }
 }
 
@@ -1401,6 +1819,7 @@ pub fn youtube_from_url(url: &str) -> Result<ImportBundle, String> {
             description: "Importada desde YouTube Music. Las coincidencias ya son directas.".into(),
             source: "youtube".into(),
             tracks,
+            ..Default::default()
         }],
         warnings: vec![
             "Las pistas de YouTube se descargan del vídeo original que indica la playlist.".into(),
@@ -1715,7 +2134,7 @@ spotify:track:abc,Bajamar,Mareas,Lúa,https://i.scdn.co/image/abc,88000\n";
         )
         .unwrap();
 
-        let found = find_exportify_downloads(&root);
+        let found = find_exportify_downloads_with_inbox(&root, None, false);
         let mut names: Vec<&str> = found.files.iter().map(|file| file.name.as_str()).collect();
         names.sort();
         assert_eq!(names, ["mi_lista.csv", "spotify_playlists.zip"]);
@@ -1725,6 +2144,8 @@ spotify:track:abc,Bajamar,Mareas,Lúa,https://i.scdn.co/image/abc,88000\n";
             .find(|file| file.name == "mi_lista.csv")
             .unwrap();
         assert_eq!((csv.playlists, csv.tracks), (1, 1));
+        assert_eq!(csv.kind, "csv");
+        assert_eq!(csv.playlist_names, ["mi lista"]);
 
         let paths: Vec<std::path::PathBuf> = found
             .files
@@ -1736,5 +2157,47 @@ spotify:track:abc,Bajamar,Mareas,Lúa,https://i.scdn.co/image/abc,88000\n";
         playlists.sort();
         assert_eq!(playlists, ["Noche", "mi lista"]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exportify_extended_columns_skip_episodes_and_preserve_metadata() {
+        let content = "\"Track URI\",\"Track Name\",\"Artist Name(s)\",\"Album Name\",\"Album Release Date\",\"Album Image URL\",\"Disc Number\",\"Track Number\",\"Track Duration (ms)\",\"ISRC\",\"Genres\"\n\
+\"spotify:track:via\",\"Vía 88\",\"Nocturno 88\",\"Autopista\",\"2024-05-12\",\"https://i.scdn.co/image/aut\",\"1\",\"3\",\"78000\",\"ES0000000001\",\"synthwave, dream pop\"\n\
+\"spotify:episode:pod1\",\"Un episodio\",\"Podcast\",\"Show\",\"2025-01-01\",\"\",\"\",\"\",\"600000\",\"\",\"\"\n\
+\"spotify:local:L%C3%BAa:Mareas:Bajamar:88\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\"\n";
+        let playlists = parse_csv(content, "Liked Songs", "Liked_Songs.csv");
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].source_id, "liked");
+        assert_eq!(playlists[0].tracks.len(), 2);
+        let first = &playlists[0].tracks[0];
+        assert_eq!(first.year, Some(2024));
+        assert_eq!(first.disc_number, Some(1));
+        assert_eq!(first.track_number, Some(3));
+        assert_eq!(first.isrc, "ES0000000001");
+        assert_eq!(first.genre, "synthwave");
+        assert_eq!(first.spotify_uri, "spotify:track:via");
+        let local = &playlists[0].tracks[1];
+        assert_eq!(local.title, "Bajamar");
+        assert_eq!(local.artist, "Lúa");
+        assert_eq!(local.album, "Mareas");
+        assert_eq!(local.duration, 88.0);
+    }
+
+    #[test]
+    fn extracts_spotify_playlists_albums_and_tracks() {
+        assert_eq!(
+            extract_spotify_resource(
+                "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc"
+            ),
+            Some(SpotifyResource::Playlist("37i9dQZF1DXcBWIGoYBM5M".into()))
+        );
+        assert_eq!(
+            extract_spotify_resource("https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy"),
+            Some(SpotifyResource::Album("4aawyAB9vmqN3uQ7FjRGTy".into()))
+        );
+        assert_eq!(
+            extract_spotify_resource("spotify:track:4iV5W9uYEdYUVa79Axb7Rh"),
+            Some(SpotifyResource::Track("4iV5W9uYEdYUVa79Axb7Rh".into()))
+        );
     }
 }

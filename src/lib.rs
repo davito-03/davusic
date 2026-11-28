@@ -30,14 +30,55 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use audio::AudioHandle;
 use models::{
-    Config, DownloadRequest, DownloadResult, DownloadedFile, ImportBundle, ImportMatch,
-    ImportedTrack, LibraryScanResult, LibrarySnapshot, LyricsResult, OnlineTrack, PlaybackRequest,
-    PlayerSnapshot, SpotifyPlaylistPage, SpotifyStatus, UserCatalog, WallpaperDiscovery,
-    YoutubeToolsStatus,
+    AudioDeviceInfo, AudioSettings, Config, DownloadRequest, DownloadResult, DownloadedFile,
+    ImportBundle, ImportMatch, ImportedTrack, LibraryScanResult, LibrarySnapshot, LyricsResult,
+    OnlineTrack, PlaybackRequest, PlayerSnapshot, SpotifyPlaylistPage, SpotifyStatus, UserCatalog,
+    WallpaperDiscovery, YoutubeToolsStatus,
 };
 use mpris::MprisHandle;
 use paths::Paths;
 use playlist_import::ExportPlaylist;
+
+fn audio_settings_from_config(config: &Config) -> AudioSettings {
+    AudioSettings {
+        replay_gain: config.replay_gain.clone(),
+        crossfade_secs: config.crossfade_secs,
+        eq_enabled: config.eq_enabled,
+        eq_bands: config.eq_bands,
+        audio_device: config.audio_device.clone(),
+        youtube_codec: config.youtube_codec.clone(),
+    }
+}
+
+fn sanitize_audio_settings(mut settings: AudioSettings) -> AudioSettings {
+    settings.replay_gain = match settings.replay_gain.trim().to_ascii_lowercase().as_str() {
+        "track" => "track".to_string(),
+        "album" => "album".to_string(),
+        _ => "off".to_string(),
+    };
+    settings.crossfade_secs = if settings.crossfade_secs.is_finite() {
+        settings.crossfade_secs.clamp(0.0, 8.0)
+    } else {
+        0.0
+    };
+    for band in &mut settings.eq_bands {
+        *band = if band.is_finite() {
+            band.clamp(-12.0, 12.0)
+        } else {
+            0.0
+        };
+    }
+    settings.audio_device = settings
+        .audio_device
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    settings.youtube_codec = match settings.youtube_codec.trim().to_ascii_lowercase().as_str() {
+        "opus" => "opus".to_string(),
+        "m4a" | "aac" => "m4a".to_string(),
+        _ => "auto".to_string(),
+    };
+    settings
+}
 
 struct AppState {
     paths: Arc<Paths>,
@@ -298,8 +339,16 @@ async fn play_track(
         let title = request.title.clone();
         let artist = request.artist.clone();
         let wanted_duration = request.duration;
+        let codec = state.config.lock().youtube_codec.clone();
         let prepared = tauri::async_runtime::spawn_blocking(move || {
-            youtube::prepare_playback(&paths, &hint, &title, &artist, wanted_duration)
+            youtube::prepare_playback_with_codec(
+                &paths,
+                &hint,
+                &title,
+                &artist,
+                wanted_duration,
+                &codec,
+            )
         })
         .await
         .map_err(|error| format!("La preparación se interrumpió: {error}"))??;
@@ -348,6 +397,7 @@ async fn play_track(
         art_url,
     );
     state.mpris.set_playing(true);
+    state.mpris.set_position(0.0);
     let snapshot = state.audio.snapshot();
     state.mpris.set_volume(snapshot.volume.min(1.0));
     Ok(serde_json::json!({
@@ -375,13 +425,15 @@ async fn prefetch_track(
     }
     let epoch = state.data_epoch.load(Ordering::SeqCst);
     let paths = state.paths.clone();
+    let codec = state.config.lock().youtube_codec.clone();
     let prepared = tauri::async_runtime::spawn_blocking(move || {
-        youtube::prepare_playback(
+        youtube::prepare_playback_with_codec(
             &paths,
             &request.path,
             &request.title,
             &request.artist,
             request.duration,
+            &codec,
         )
     })
     .await
@@ -393,7 +445,118 @@ async fn prefetch_track(
         "ready": true,
         "uri": prepared.url,
         "video_id": prepared.video_id,
+        "cover": prepared.cover,
     }))
+}
+
+/// Prepara y encola la siguiente pista dentro del motor nativo para reproducción
+/// gapless o transición suave sin pausa al terminar la canción actual.
+#[tauri::command]
+async fn queue_next_track(
+    state: tauri::State<'_, AppState>,
+    request: PlaybackRequest,
+) -> Result<serde_json::Value, String> {
+    let gen = state.play_generation.load(Ordering::SeqCst);
+    let mut request = request;
+    if request.path.trim().is_empty() && !request.uri.trim().is_empty() {
+        request.path = request.uri.clone();
+    }
+    let mut resolved_uri = request.uri.clone();
+    let mut resolved_cover = request.cover.clone();
+    let mut resolved_video_id = String::new();
+
+    if youtube::needs_prepare(&request) {
+        let paths = state.paths.clone();
+        let hint = if request.path.trim().is_empty() {
+            request.uri.clone()
+        } else {
+            request.path.clone()
+        };
+        let title = request.title.clone();
+        let artist = request.artist.clone();
+        let wanted_duration = request.duration;
+        let codec = state.config.lock().youtube_codec.clone();
+        let prepared = tauri::async_runtime::spawn_blocking(move || {
+            youtube::prepare_playback_with_codec(
+                &paths,
+                &hint,
+                &title,
+                &artist,
+                wanted_duration,
+                &codec,
+            )
+        })
+        .await
+        .map_err(|error| format!("La preparación se interrumpió: {error}"))??;
+        if state.play_generation.load(Ordering::SeqCst) != gen {
+            return Ok(serde_json::json!({ "queued": false, "cancelled": true }));
+        }
+        request.path = prepared.path.to_string_lossy().to_string();
+        if prepared.duration > 0.0 {
+            request.duration = prepared.duration;
+        }
+        if request.cover.is_empty() && !prepared.cover.is_empty() {
+            request.cover = prepared.cover.clone();
+        }
+        resolved_uri = prepared.url;
+        resolved_cover = request.cover.clone();
+        resolved_video_id = prepared.video_id;
+    }
+
+    state.audio.queue_next(request.clone())?;
+    Ok(serde_json::json!({
+        "queued": true,
+        "track_id": request.id,
+        "uri": resolved_uri,
+        "cover": resolved_cover,
+        "video_id": resolved_video_id,
+    }))
+}
+
+#[tauri::command]
+fn clear_next_track(state: tauri::State<'_, AppState>) {
+    state.audio.clear_queued();
+}
+
+#[tauri::command]
+fn get_audio_settings(state: tauri::State<'_, AppState>) -> AudioSettings {
+    audio_settings_from_config(&state.config.lock())
+}
+
+#[tauri::command]
+async fn set_audio_settings(
+    state: tauri::State<'_, AppState>,
+    settings: AudioSettings,
+) -> Result<serde_json::Value, String> {
+    let clean = sanitize_audio_settings(settings);
+    let applied = {
+        let audio = state.audio.clone();
+        let next = clean.clone();
+        tauri::async_runtime::spawn_blocking(move || audio.apply_settings(next))
+            .await
+            .map_err(|error| format!("No se pudo aplicar el ajuste de audio: {error}"))?
+    }?;
+    {
+        let mut config = state.config.lock();
+        config.replay_gain = clean.replay_gain.clone();
+        config.crossfade_secs = clean.crossfade_secs;
+        config.eq_enabled = clean.eq_enabled;
+        config.eq_bands = clean.eq_bands;
+        config.audio_device = clean.audio_device.clone();
+        config.youtube_codec = clean.youtube_codec.clone();
+        write_config(&state.paths, &config);
+    }
+    Ok(serde_json::json!({
+        "settings": clean,
+        "active_device": applied,
+    }))
+}
+
+#[tauri::command]
+async fn list_audio_devices() -> Vec<AudioDeviceInfo> {
+    tauri::async_runtime::spawn_blocking(audio::list_output_devices)
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -430,7 +593,9 @@ fn stop_playback(state: tauri::State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 fn seek_playback(state: tauri::State<'_, AppState>, position: f64) -> Result<(), String> {
-    state.audio.seek(position)
+    state.audio.seek(position)?;
+    state.mpris.set_position(position);
+    Ok(())
 }
 
 #[tauri::command]
@@ -446,9 +611,7 @@ fn set_playback_volume(
 
 #[tauri::command]
 fn get_player_state(state: tauri::State<'_, AppState>) -> PlayerSnapshot {
-    let snapshot = state.audio.snapshot();
-    state.mpris.set_position(snapshot.position);
-    snapshot
+    state.audio.snapshot()
 }
 
 // ---------- temas de wallpapers ----------
@@ -590,14 +753,75 @@ async fn parse_playlist_paths(paths: Vec<String>) -> Result<ImportBundle, String
     .map_err(|error| format!("La importación se interrumpió: {error}"))?
 }
 
-/// Lista los CSV/ZIP de Exportify que haya en la carpeta de descargas.
+fn default_downloads_dir() -> PathBuf {
+    dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
+        .unwrap_or_default()
+}
+
+/// Lista los CSV/ZIP de Exportify que haya en la carpeta de descargas o en la elegida.
 #[tauri::command]
-async fn exportify_downloads() -> Result<models::ExportifyDownloads, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let folder = dirs::download_dir()
-            .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
-            .unwrap_or_default();
-        playlist_import::find_exportify_downloads(&folder)
+async fn exportify_downloads(
+    state: tauri::State<'_, AppState>,
+    folder: Option<String>,
+) -> Result<models::ExportifyDownloads, String> {
+    let configured = state.config.lock().exportify_dir.clone();
+    let inbox = state.paths.exportify_inbox();
+    tauri::async_runtime::spawn_blocking(move || {
+        let override_dir = folder
+            .map(|f| f.trim().to_string())
+            .filter(|f| !f.is_empty())
+            .or_else(|| configured.filter(|f| !f.trim().is_empty()));
+        let (target, is_custom) = match override_dir {
+            Some(custom) => {
+                let candidate = PathBuf::from(&custom);
+                if candidate.is_dir() {
+                    (candidate, true)
+                } else {
+                    (default_downloads_dir(), false)
+                }
+            }
+            None => (default_downloads_dir(), false),
+        };
+        playlist_import::find_exportify_downloads_with_inbox(&target, Some(&inbox), is_custom)
+    })
+    .await
+    .map_err(|error| format!("No se pudo revisar la carpeta de descargas: {error}"))
+}
+
+#[tauri::command]
+async fn choose_exportify_folder(
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<models::ExportifyDownloads>, String> {
+    let Some(folder) = dialogs::pick_folder("Elegir carpeta de descargas de Exportify") else {
+        return Ok(None);
+    };
+    let path = std::fs::canonicalize(&folder).unwrap_or(folder);
+    let mut config = state.config.lock().clone();
+    config.exportify_dir = Some(path.to_string_lossy().to_string());
+    write_config(&state.paths, &config);
+    *state.config.lock() = config;
+    let inbox = state.paths.exportify_inbox();
+    let found = tauri::async_runtime::spawn_blocking(move || {
+        playlist_import::find_exportify_downloads_with_inbox(&path, Some(&inbox), true)
+    })
+    .await
+    .map_err(|error| format!("No se pudo revisar la carpeta elegida: {error}"))?;
+    Ok(Some(found))
+}
+
+#[tauri::command]
+async fn reset_exportify_folder(
+    state: tauri::State<'_, AppState>,
+) -> Result<models::ExportifyDownloads, String> {
+    let mut config = state.config.lock().clone();
+    config.exportify_dir = None;
+    write_config(&state.paths, &config);
+    *state.config.lock() = config;
+    let inbox = state.paths.exportify_inbox();
+    tauri::async_runtime::spawn_blocking(move || {
+        let folder = default_downloads_dir();
+        playlist_import::find_exportify_downloads_with_inbox(&folder, Some(&inbox), false)
     })
     .await
     .map_err(|error| format!("No se pudo revisar la carpeta de descargas: {error}"))
@@ -616,13 +840,18 @@ async fn import_playlist_url(
     let paths = state.paths.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let lower = url.to_lowercase();
-        if lower.contains("spotify.com") || lower.starts_with("spotify:") {
+        if lower.contains("spotify.com")
+            || lower.contains("spotify.link")
+            || lower.contains("spotify.app.link")
+            || lower.starts_with("spotify:")
+        {
+            let resolved = playlist_import::resolve_spotify_short_url(&url);
             if spotify::is_connected(&paths) {
-                if let Ok(bundle) = spotify::import_url(&paths, &url) {
+                if let Ok(bundle) = spotify::import_url(&paths, &resolved) {
                     return Ok(bundle);
                 }
             }
-            playlist_import::spotify_from_url(&url)
+            playlist_import::spotify_from_url(&resolved)
         } else if lower.contains("youtube.com") || lower.contains("youtu.be") {
             playlist_import::youtube_from_url(&url)
         } else {
@@ -706,6 +935,31 @@ async fn spotify_import_playlist(
 }
 
 #[tauri::command]
+async fn spotify_import_playlists(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    playlist_ids: Vec<String>,
+) -> Result<ImportBundle, String> {
+    let paths = state.paths.clone();
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        spotify::import_playlists(&paths, &playlist_ids, |done, total, name| {
+            let _ = handle.emit(
+                "spotify-import-progress",
+                serde_json::json!({
+                    "kind": "selection",
+                    "done": done,
+                    "total": total,
+                    "name": name,
+                }),
+            );
+        })
+    })
+    .await
+    .map_err(|error| format!("La importación de Spotify se interrumpió: {error}"))?
+}
+
+#[tauri::command]
 async fn spotify_import_library(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
@@ -777,6 +1031,22 @@ fn save_user_catalog(
 }
 
 #[tauri::command]
+fn save_user_playlists(
+    state: tauri::State<'_, AppState>,
+    playlists: Vec<serde_json::Value>,
+) -> Result<(), String> {
+    write_json_atomic(&state.paths.catalog_playlists, &playlists)
+}
+
+#[tauri::command]
+fn save_user_streams(
+    state: tauri::State<'_, AppState>,
+    streams: Vec<serde_json::Value>,
+) -> Result<(), String> {
+    write_json_atomic(&state.paths.catalog_streams, &streams)
+}
+
+#[tauri::command]
 fn load_user_fonts(state: tauri::State<'_, AppState>) -> serde_json::Value {
     std::fs::read_to_string(&state.paths.catalog_fonts)
         .ok()
@@ -809,18 +1079,7 @@ fn save_playback_session(
 }
 
 fn write_json_atomic(path: &Path, value: &impl serde::Serialize) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("No se pudo crear la carpeta del catálogo: {error}"))?;
-    }
-    let raw = serde_json::to_vec(value)
-        .map_err(|error| format!("No se pudo serializar el catálogo: {error}"))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &raw)
-        .map_err(|error| format!("No se pudo escribir el catálogo: {error}"))?;
-    std::fs::rename(&tmp, path)
-        .map_err(|error| format!("No se pudo activar el catálogo: {error}"))?;
-    Ok(())
+    paths::write_json_atomic(path, value)
 }
 
 #[tauri::command]
@@ -875,6 +1134,219 @@ fn open_external(url: String) -> Result<(), String> {
     platform::open_url(trimmed)
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const EXPORTIFY_HUD_SCRIPT: &str = r#"(function () {
+  var host = '';
+  try { host = String(window.location.hostname || '').toLowerCase(); } catch (_) { return; }
+  if (!/(^|\.)exportify\.(net|app)$/.test(host)) return;
+  function applyDavusicSkin() {
+    if (document.getElementById('davusic-exportify-hud-style')) return;
+    var style = document.createElement('style');
+    style.id = 'davusic-exportify-hud-style';
+    style.textContent = [
+      ':root { color-scheme: dark !important; }',
+      'html, body { background: #090b10 !important; color: #eef2fb !important; font-family: system-ui, -apple-system, sans-serif !important; }',
+      'body { padding-top: 52px !important; }',
+      '#davusic-exportify-banner { position: fixed; top: 0; left: 0; right: 0; z-index: 2147483647; display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 44px; padding: 0 18px; background: linear-gradient(90deg, rgba(16, 22, 34, 0.96), rgba(14, 29, 34, 0.96)); border-bottom: 1px solid rgba(104, 227, 207, 0.28); color: #eef2fb; font-size: 13px; box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45); backdrop-filter: blur(8px); }',
+      '#davusic-exportify-banner strong { color: #68e3cf; font-weight: 700; letter-spacing: 0.02em; }',
+      '#davusic-exportify-banner span { opacity: 0.86; }',
+      '.card, .table, table, .panel, .modal-content, .list-group-item { background: #111621 !important; color: #eef2fb !important; border-color: rgba(255,255,255,0.09) !important; border-radius: 12px !important; }',
+      'table th, table td { color: #dce3f2 !important; border-color: rgba(255,255,255,0.07) !important; vertical-align: middle !important; }',
+      'input, select, .form-control { background: #0c1018 !important; color: #eef2fb !important; border: 1px solid rgba(255,255,255,0.14) !important; border-radius: 10px !important; }',
+      '.btn-primary, .btn-success, button.btn-outline-secondary:hover, #loginButton { background: #5de0c8 !important; border-color: #5de0c8 !important; color: #071312 !important; font-weight: 700 !important; border-radius: 10px !important; }',
+      '.btn-outline-secondary, .btn-secondary { background: rgba(255,255,255,0.07) !important; color: #eef2fb !important; border: 1px solid rgba(255,255,255,0.14) !important; border-radius: 10px !important; }',
+      'a { color: #7ae9d4 !important; }'
+    ].join('\n');
+    (document.head || document.documentElement).appendChild(style);
+    if (document.body && !document.getElementById('davusic-exportify-banner')) {
+      var banner = document.createElement('div');
+      banner.id = 'davusic-exportify-banner';
+      banner.innerHTML = '<div><strong>DAVUSIC × EXPORTIFY</strong> &nbsp;<span>Pulsa <b>Export All</b> o <b>Export</b>: Davusic capturará e importará el ZIP o CSV automáticamente.</span></div>';
+      document.body.prepend(banner);
+    }
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', applyDavusicSkin, { once: true });
+  } else {
+    applyDavusicSkin();
+  }
+  setTimeout(applyDavusicSkin, 400);
+})();"#;
+
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn sanitize_exportify_download_name(suggested: Option<&str>, url: &tauri::Url) -> String {
+    let raw = suggested
+        .unwrap_or("")
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("");
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').to_string();
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.ends_with(".zip") || lower.ends_with(".csv") {
+        return cleaned;
+    }
+    let url_str = url.as_str().to_ascii_lowercase();
+    let ext = if url_str.contains(".zip") || url_str.contains("application/zip") {
+        "zip"
+    } else {
+        "csv"
+    };
+    if cleaned.is_empty() || cleaned == "download" {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("exportify-{stamp}.{ext}")
+    } else {
+        format!("{cleaned}.{ext}")
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn unique_inbox_path(inbox: &Path, filename: &str) -> PathBuf {
+    let candidate = inbox.join(filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let stem = candidate
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("exportify");
+    let ext = candidate
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("csv");
+    for idx in 2..=999 {
+        let next = inbox.join(format!("{stem}-{idx}.{ext}"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    inbox.join(format!("{stem}-{stamp}.{ext}"))
+}
+
+/// Abre Exportify en una ventana nativa integrada dentro de Davusic, con estilo oscuro
+/// armonizado (sin tocar `accounts.spotify.com` ni exponer IPC) y captura automática
+/// de descargas ZIP/CSV directamente hacia el buzón interno de importación.
+#[tauri::command]
+async fn open_exportify_window(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (app, state);
+        open_external("https://exportify.net/".to_string())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        if let Some(existing) = app.get_webview_window("exportify") {
+            let _ = existing.unminimize();
+            let _ = existing.set_focus();
+            return Ok(());
+        }
+        if platform::IS_ANDROID {
+            return open_external("https://exportify.net/".to_string());
+        }
+        let inbox = state.paths.exportify_inbox();
+        let _ = std::fs::create_dir_all(&inbox);
+        let parsed_url: tauri::Url = "https://exportify.net/"
+            .parse()
+            .map_err(|error| format!("URL inválida de Exportify: {error}"))?;
+        let last_dest: Arc<StdMutex<Option<PathBuf>>> = Arc::new(StdMutex::new(None));
+        let capture_app = app.clone();
+
+        tauri::WebviewWindowBuilder::new(
+            &app,
+            "exportify",
+            tauri::WebviewUrl::External(parsed_url),
+        )
+        .title("Davusic × Exportify")
+        .inner_size(1060.0, 740.0)
+        .min_inner_size(740.0, 520.0)
+        .center()
+        .initialization_script(EXPORTIFY_HUD_SCRIPT)
+        .on_download(move |_webview, event| match event {
+            tauri::webview::DownloadEvent::Requested { url, destination } => {
+                let _ = std::fs::create_dir_all(&inbox);
+                let name = sanitize_exportify_download_name(
+                    destination.file_name().and_then(|n| n.to_str()),
+                    &url,
+                );
+                let target = unique_inbox_path(&inbox, &name);
+                *destination = target.clone();
+                if let Ok(mut guard) = last_dest.lock() {
+                    *guard = Some(target);
+                }
+                true
+            }
+            tauri::webview::DownloadEvent::Finished { url, path, success } => {
+                let fallback = last_dest.lock().ok().and_then(|mut g| g.take());
+                if success {
+                    if let Some(final_path) = path.or(fallback) {
+                        if final_path.is_file() {
+                            let name = final_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("exportify")
+                                .to_string();
+                            let _ = capture_app.emit(
+                                "exportify-captured",
+                                serde_json::json!({
+                                    "path": final_path.to_string_lossy().to_string(),
+                                    "name": name,
+                                    "url": url.as_str(),
+                                }),
+                            );
+                            if let Some(main_win) = capture_app.get_webview_window("main") {
+                                let _ = main_win.unminimize();
+                                let _ = main_win.set_focus();
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            _ => true,
+        })
+        .build()
+        .map_err(|error| format!("No se pudo abrir la ventana integrada de Exportify: {error}"))?;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn close_exportify_window(app: AppHandle) -> bool {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
+        false
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        if let Some(win) = app.get_webview_window("exportify") {
+            win.close().is_ok()
+        } else {
+            false
+        }
+    }
+}
+
 #[tauri::command]
 async fn factory_reset(
     app: AppHandle,
@@ -918,108 +1390,182 @@ async fn match_import_tracks(
     }
     let paths = state.paths.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        use std::collections::HashMap;
         let total = tracks.len();
-        let workers = total.min(4).max(1);
-        let tracks = Arc::new(tracks);
-        let results: Arc<StdMutex<Vec<Option<ImportMatch>>>> =
-            Arc::new(StdMutex::new((0..total).map(|_| None).collect()));
-        let next = Arc::new(AtomicUsize::new(0));
-        let done = Arc::new(AtomicUsize::new(0));
-        // Tope de búsquedas por tanda; el resto se resuelve al reproducir.
-        let search_budget = Arc::new(AtomicUsize::new(300));
+        let mut results: Vec<Option<ImportMatch>> = vec![None; total];
+        let mut pending_keys: Vec<String> = Vec::new();
+        let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
 
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                let paths = paths.clone();
-                let app = app.clone();
-                let tracks = tracks.clone();
-                let results = results.clone();
-                let next = next.clone();
-                let done = done.clone();
-                let search_budget = search_budget.clone();
-                scope.spawn(move || loop {
-                    let index = next.fetch_add(1, Ordering::SeqCst);
-                    if index >= total {
-                        break;
-                    }
-                    let track = &tracks[index];
-                    let mut candidates = Vec::new();
-                    let mut error = None;
-                    if let Some(direct) = youtube::direct_candidate(&track.uri) {
-                        candidates.push(direct);
-                    } else if let Some(known) =
-                        youtube::cached_match(&paths, &track.title, &track.artist)
-                            .and_then(|id| youtube::direct_candidate(&id))
-                    {
-                        candidates.push(known);
-                    } else if search_budget
-                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                        .is_ok()
-                    {
-                        match youtube::resolve_candidates(
-                            &paths,
-                            &track.title,
-                            &track.artist,
-                            track.duration,
-                        ) {
-                            Ok(found) => {
-                                if let Some(top) = found
-                                    .first()
-                                    .filter(|top| top.score >= youtube::CONFIDENT_SCORE)
-                                {
-                                    youtube::remember_match(
-                                        &paths,
-                                        &track.title,
-                                        &track.artist,
-                                        &top.video_id,
-                                    );
-                                }
-                                candidates = found;
-                            }
-                            Err(message) => error = Some(message),
-                        }
-                    } else {
-                        error = Some(
-                            "Se resolverá al pulsar play. No hace falta coincidencia previa."
-                                .into(),
-                        );
-                    }
-                    let best = candidates
-                        .first()
-                        .filter(|candidate| candidate.score >= youtube::CONFIDENT_SCORE)
-                        .cloned();
-                    let result = ImportMatch {
-                        track_id: track.id.clone(),
-                        best,
-                        candidates,
-                        error,
-                    };
-                    if let Ok(mut guard) = results.lock() {
-                        guard[index] = Some(result);
-                    }
-                    let finished = done.fetch_add(1, Ordering::SeqCst) + 1;
-                    let _ = app.emit(
-                        "import-match-progress",
-                        serde_json::json!({
-                            "done": finished,
-                            "total": total,
-                            "track_id": track.id,
-                            "title": track.title,
-                            "artist": track.artist,
-                            "best": guard_best(&results, index),
-                        }),
-                    );
+        for (index, track) in tracks.iter().enumerate() {
+            if let Some(direct) = youtube::direct_candidate(&track.uri) {
+                let candidates = vec![direct.clone()];
+                results[index] = Some(ImportMatch {
+                    track_id: track.id.clone(),
+                    best: Some(direct),
+                    candidates,
+                    error: None,
                 });
+                continue;
             }
-        });
+            if let Some(known) = youtube::cached_match(&paths, &track.title, &track.artist)
+                .and_then(|id| youtube::direct_candidate(&id))
+            {
+                let candidates = vec![known.clone()];
+                results[index] = Some(ImportMatch {
+                    track_id: track.id.clone(),
+                    best: Some(known),
+                    candidates,
+                    error: None,
+                });
+                continue;
+            }
+            let dedup_key = youtube::match_key(&track.title, &track.artist);
+            let group_key = if dedup_key.len() < 3 {
+                format!("idx:{index}")
+            } else {
+                dedup_key
+            };
+            groups
+                .entry(group_key.clone())
+                .or_insert_with(|| {
+                    pending_keys.push(group_key);
+                    Vec::new()
+                })
+                .push(index);
+        }
 
-        let guard = results
-            .lock()
-            .map_err(|_| "La búsqueda se bloqueó.".to_string())?;
-        Ok(guard
-            .iter()
+        let already_done = results.iter().filter(|r| r.is_some()).count();
+        let done = Arc::new(AtomicUsize::new(already_done));
+        for (index, result) in results.iter().enumerate() {
+            if let Some(res) = result {
+                let track = &tracks[index];
+                let _ = app.emit(
+                    "import-match-progress",
+                    serde_json::json!({
+                        "done": already_done,
+                        "total": total,
+                        "track_id": track.id,
+                        "title": track.title,
+                        "artist": track.artist,
+                        "best": res.best,
+                    }),
+                );
+            }
+        }
+
+        if !pending_keys.is_empty() {
+            let unique_total = pending_keys.len();
+            let workers = unique_total.clamp(1, 4);
+            let results = Arc::new(StdMutex::new(results));
+            let next = Arc::new(AtomicUsize::new(0));
+            // Tope de búsquedas por tanda; el resto se resuelve al reproducir.
+            let search_budget = Arc::new(AtomicUsize::new(300));
+            let tracks_ref = &tracks;
+            let groups_ref = &groups;
+            let pending_ref = &pending_keys;
+
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let paths = paths.clone();
+                    let app = app.clone();
+                    let results = results.clone();
+                    let next = next.clone();
+                    let done = done.clone();
+                    let search_budget = search_budget.clone();
+                    scope.spawn(move || loop {
+                        let group_idx = next.fetch_add(1, Ordering::SeqCst);
+                        let Some(group_key) = pending_ref.get(group_idx) else {
+                            break;
+                        };
+                        let indices = &groups_ref[group_key];
+                        let rep = &tracks_ref[indices[0]];
+                        let mut candidates = Vec::new();
+                        let mut error = None;
+                        if search_budget
+                            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                            .is_ok()
+                        {
+                            match youtube::resolve_candidates(
+                                &paths,
+                                &rep.title,
+                                &rep.artist,
+                                rep.duration,
+                            ) {
+                                Ok(found) => {
+                                    if let Some(top) = found
+                                        .first()
+                                        .filter(|top| top.score >= youtube::CONFIDENT_SCORE)
+                                    {
+                                        youtube::remember_match_mem(
+                                            &paths,
+                                            &rep.title,
+                                            &rep.artist,
+                                            &top.video_id,
+                                        );
+                                    }
+                                    candidates = found;
+                                }
+                                Err(message) => error = Some(message),
+                            }
+                        } else {
+                            error = Some(
+                                "Se resolverá al pulsar play. No hace falta coincidencia previa."
+                                    .into(),
+                            );
+                        }
+                        let best = candidates
+                            .first()
+                            .filter(|candidate| candidate.score >= youtube::CONFIDENT_SCORE)
+                            .cloned();
+                        for &idx in indices {
+                            let track = &tracks_ref[idx];
+                            let result = ImportMatch {
+                                track_id: track.id.clone(),
+                                best: best.clone(),
+                                candidates: candidates.clone(),
+                                error: error.clone(),
+                            };
+                            if let Ok(mut guard) = results.lock() {
+                                guard[idx] = Some(result);
+                            }
+                            let finished = done.fetch_add(1, Ordering::SeqCst) + 1;
+                            let _ = app.emit(
+                                "import-match-progress",
+                                serde_json::json!({
+                                    "done": finished,
+                                    "total": total,
+                                    "track_id": track.id,
+                                    "title": track.title,
+                                    "artist": track.artist,
+                                    "best": best,
+                                }),
+                            );
+                        }
+                    });
+                }
+            });
+
+            youtube::flush_matches(&paths);
+            let guard = results
+                .lock()
+                .map_err(|_| "La búsqueda se bloqueó.".to_string())?;
+            return Ok(guard
+                .iter()
+                .map(|item| {
+                    item.clone().unwrap_or(ImportMatch {
+                        track_id: String::new(),
+                        best: None,
+                        candidates: Vec::new(),
+                        error: Some("No se pudo buscar esta pista.".into()),
+                    })
+                })
+                .collect());
+        }
+
+        Ok(results
+            .into_iter()
             .map(|item| {
-                item.clone().unwrap_or(ImportMatch {
+                item.unwrap_or(ImportMatch {
                     track_id: String::new(),
                     best: None,
                     candidates: Vec::new(),
@@ -1030,17 +1576,6 @@ async fn match_import_tracks(
     })
     .await
     .map_err(|error| format!("La búsqueda se interrumpió: {error}"))?
-}
-
-fn guard_best(
-    results: &StdMutex<Vec<Option<ImportMatch>>>,
-    index: usize,
-) -> Option<models::MatchCandidate> {
-    results
-        .lock()
-        .ok()
-        .and_then(|guard| guard.get(index).cloned().flatten())
-        .and_then(|item| item.best)
 }
 
 #[tauri::command]
@@ -1201,6 +1736,31 @@ fn mime_for(path: &Path) -> &'static str {
     }
 }
 
+fn resolve_cover_variant(paths: &Paths, name: &str, small: bool) -> Option<PathBuf> {
+    if small {
+        let small_name = format!("sm-{name}");
+        if let Some(cached) = paths.is_cover_file(&small_name) {
+            return Some(cached);
+        }
+        if let Some(full_path) = paths.is_cover_file(name) {
+            if let Some(file_name) = full_path.file_name().and_then(|n| n.to_str()) {
+                let small_target = paths.covers.join(format!("sm-{file_name}"));
+                if let Ok(bytes) = std::fs::read(&full_path) {
+                    if let Ok(img) = image::load_from_memory(&bytes) {
+                        palette::save_jpeg_thumb_ref(&small_target, &img, 128, 78);
+                        if small_target.is_file() {
+                            return Some(small_target);
+                        }
+                    }
+                }
+            }
+            return Some(full_path);
+        }
+        return None;
+    }
+    paths.is_cover_file(name)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let paths = Paths::new();
@@ -1209,24 +1769,35 @@ pub fn run() {
     let setup_paths = paths.clone();
 
     tauri::Builder::default()
-        .register_uri_scheme_protocol("cover", move |_app, request| {
-            let raw = request.uri().path().trim_start_matches('/');
-            let name = paths::percent_decode(raw);
-            let file = cover_paths.is_cover_file(&name);
-            let mime = file.as_deref().map(mime_for).unwrap_or("image/jpeg");
-            serve_file(file, mime)
+        .register_asynchronous_uri_scheme_protocol("cover", move |_app, request, responder| {
+            let paths = cover_paths.clone();
+            let raw = request.uri().path().trim_start_matches('/').to_string();
+            let small = request
+                .uri()
+                .query()
+                .is_some_and(|q| q.split('&').any(|pair| pair == "s=sm"));
+            tauri::async_runtime::spawn_blocking(move || {
+                let name = paths::percent_decode(&raw);
+                let file = resolve_cover_variant(&paths, &name, small);
+                let mime = file.as_deref().map(mime_for).unwrap_or("image/jpeg");
+                responder.respond(serve_file(file, mime));
+            });
         })
-        .register_uri_scheme_protocol("wallpaper", move |_app, request| {
-            let raw = request.uri().path().trim_start_matches('/');
-            let name = paths::percent_decode(raw);
-            let file = wallpaper_paths.is_theme_file(&name);
-            serve_file(file, "image/jpeg")
+        .register_asynchronous_uri_scheme_protocol("wallpaper", move |_app, request, responder| {
+            let paths = wallpaper_paths.clone();
+            let raw = request.uri().path().trim_start_matches('/').to_string();
+            tauri::async_runtime::spawn_blocking(move || {
+                let name = paths::percent_decode(&raw);
+                let file = paths.is_theme_file(&name);
+                responder.respond(serve_file(file, "image/jpeg"));
+            });
         })
         .setup(move |app| {
             let handle = app.handle().clone();
             let config = read_config(&setup_paths);
             let snapshot = library::load_cache(&setup_paths);
-            let audio = AudioHandle::spawn(handle.clone(), setup_paths.clone());
+            let audio_settings = audio_settings_from_config(&config);
+            let audio = AudioHandle::spawn(handle.clone(), setup_paths.clone(), audio_settings);
             let mpris = MprisHandle::spawn(handle.clone(), audio.clone());
             let state = AppState {
                 paths: Arc::new(setup_paths.clone()),
@@ -1247,11 +1818,19 @@ pub fn run() {
                     .spawn(move || {
                         let state = app_handle.state::<AppState>();
                         let config = state.config.lock().clone();
-                        let snapshot =
-                            library::scan(&state.paths, &config, Some(&app_handle), false);
-                        library::save_cache(&state.paths, &snapshot);
-                        *state.library.lock() = snapshot.clone();
-                        let _ = app_handle.emit("library-updated", snapshot);
+                        let cached = state.library.lock().clone();
+                        let (snapshot, changed) = library::scan_with_cached(
+                            &state.paths,
+                            &config,
+                            Some(cached),
+                            Some(&app_handle),
+                            false,
+                        );
+                        if changed {
+                            library::save_cache(&state.paths, &snapshot);
+                            *state.library.lock() = snapshot.clone();
+                            let _ = app_handle.emit("library-updated", snapshot);
+                        }
                     })
                     .ok();
             }
@@ -1266,6 +1845,11 @@ pub fn run() {
             show_in_folder,
             play_track,
             prefetch_track,
+            queue_next_track,
+            clear_next_track,
+            get_audio_settings,
+            set_audio_settings,
+            list_audio_devices,
             pause_playback,
             resume_playback,
             stop_playback,
@@ -1281,6 +1865,10 @@ pub fn run() {
             parse_playlist_path,
             parse_playlist_paths,
             exportify_downloads,
+            choose_exportify_folder,
+            reset_exportify_folder,
+            open_exportify_window,
+            close_exportify_window,
             parse_playlist_text,
             import_playlist_url,
             match_import_tracks,
@@ -1291,6 +1879,8 @@ pub fn run() {
             fetch_lyrics,
             load_user_catalog,
             save_user_catalog,
+            save_user_playlists,
+            save_user_streams,
             load_user_fonts,
             save_user_fonts,
             load_playback_session,
@@ -1302,6 +1892,7 @@ pub fn run() {
             spotify_login_cancel,
             spotify_playlists,
             spotify_import_playlist,
+            spotify_import_playlists,
             spotify_import_saved,
             spotify_import_library,
             open_external,
@@ -1392,5 +1983,38 @@ mod tests {
         assert!(paths.config_dir.is_dir());
         assert!(paths.tools.is_dir());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audio_settings_sanitizer_clamps_ranges() {
+        let dirty = AudioSettings {
+            replay_gain: "ALBUM".into(),
+            crossfade_secs: 42.0,
+            eq_enabled: true,
+            eq_bands: [-30.0, 20.0, f32::NAN, 3.5, -1.0],
+            audio_device: Some("  PipeWire  ".into()),
+            youtube_codec: "OPUS".into(),
+        };
+        let clean = sanitize_audio_settings(dirty);
+        assert_eq!(clean.replay_gain, "album");
+        assert!((clean.crossfade_secs - 8.0).abs() < 1e-6);
+        assert!((clean.eq_bands[0] + 12.0).abs() < 1e-6);
+        assert!((clean.eq_bands[1] - 12.0).abs() < 1e-6);
+        assert_eq!(clean.eq_bands[2], 0.0);
+        assert_eq!(clean.audio_device.as_deref(), Some("PipeWire"));
+        assert_eq!(clean.youtube_codec, "opus");
+    }
+
+    #[test]
+    fn exportify_filename_sanitizer_keeps_safe_csv_and_zip() {
+        let url: tauri::Url = "https://exportify.net/blob/demo".parse().unwrap();
+        assert_eq!(
+            sanitize_exportify_download_name(Some("../evil/../../playlists.zip"), &url),
+            "playlists.zip"
+        );
+        assert_eq!(
+            sanitize_exportify_download_name(Some("Liked Songs.csv"), &url),
+            "Liked Songs.csv"
+        );
     }
 }

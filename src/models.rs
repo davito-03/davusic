@@ -46,6 +46,14 @@ pub struct Track {
     /// permite saber si hay que volver a leer las etiquetas.
     #[serde(default)]
     pub file_size: u64,
+    #[serde(default)]
+    pub replay_gain_db: Option<f32>,
+    #[serde(default)]
+    pub replay_gain_peak: Option<f32>,
+    #[serde(default)]
+    pub replay_gain_album_db: Option<f32>,
+    #[serde(default)]
+    pub replay_gain_album_peak: Option<f32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -114,7 +122,15 @@ pub struct LibraryScanResult {
     pub added_tracks: usize,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+fn default_youtube_codec() -> String {
+    "auto".to_string()
+}
+
+fn default_replay_gain() -> String {
+    "off".to_string()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub folders: Vec<String>,
@@ -122,6 +138,72 @@ pub struct Config {
     pub wallpaper_dir: Option<String>,
     #[serde(default)]
     pub download_dir: Option<String>,
+    #[serde(default)]
+    pub exportify_dir: Option<String>,
+    #[serde(default)]
+    pub audio_device: Option<String>,
+    #[serde(default = "default_youtube_codec")]
+    pub youtube_codec: String,
+    #[serde(default = "default_replay_gain")]
+    pub replay_gain: String,
+    #[serde(default)]
+    pub crossfade_secs: f32,
+    #[serde(default)]
+    pub eq_enabled: bool,
+    #[serde(default)]
+    pub eq_bands: [f32; 5],
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            folders: Vec::new(),
+            wallpaper_dir: None,
+            download_dir: None,
+            exportify_dir: None,
+            audio_device: None,
+            youtube_codec: default_youtube_codec(),
+            replay_gain: default_replay_gain(),
+            crossfade_secs: 0.0,
+            eq_enabled: false,
+            eq_bands: [0.0; 5],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AudioSettings {
+    #[serde(default = "default_replay_gain")]
+    pub replay_gain: String,
+    #[serde(default)]
+    pub crossfade_secs: f32,
+    #[serde(default)]
+    pub eq_enabled: bool,
+    #[serde(default)]
+    pub eq_bands: [f32; 5],
+    #[serde(default)]
+    pub audio_device: Option<String>,
+    #[serde(default = "default_youtube_codec")]
+    pub youtube_codec: String,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self {
+            replay_gain: default_replay_gain(),
+            crossfade_secs: 0.0,
+            eq_enabled: false,
+            eq_bands: [0.0; 5],
+            audio_device: None,
+            youtube_codec: default_youtube_codec(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AudioDeviceInfo {
+    pub name: String,
+    pub is_default: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -156,6 +238,14 @@ pub struct PlaybackRequest {
     pub accent2: String,
     #[serde(default)]
     pub uri: String,
+    #[serde(default)]
+    pub replay_gain_db: Option<f32>,
+    #[serde(default)]
+    pub replay_gain_peak: Option<f32>,
+    #[serde(default)]
+    pub replay_gain_album_db: Option<f32>,
+    #[serde(default)]
+    pub replay_gain_album_peak: Option<f32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -174,6 +264,10 @@ pub struct PlayerSnapshot {
     pub volume: f64,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default)]
+    pub next_queued: Option<String>,
+    #[serde(default)]
+    pub active_device: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -224,6 +318,20 @@ pub struct ImportedTrack {
     /// Carátula remota (https) cuando el origen la ofrece.
     #[serde(default)]
     pub cover: String,
+    #[serde(default)]
+    pub year: Option<u32>,
+    #[serde(default)]
+    pub genre: String,
+    #[serde(default)]
+    pub track_number: Option<u32>,
+    #[serde(default)]
+    pub disc_number: Option<u32>,
+    #[serde(default)]
+    pub isrc: String,
+    /// URI original de Spotify (`spotify:track:...` o URL) para conservar identidad
+    /// al resolver YouTube o reexportar a Exportify.
+    #[serde(default)]
+    pub spotify_uri: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -234,6 +342,12 @@ pub struct ImportedPlaylist {
     pub description: String,
     #[serde(default)]
     pub source: String,
+    #[serde(default)]
+    pub source_id: String,
+    #[serde(default)]
+    pub cover: String,
+    #[serde(default)]
+    pub partial: bool,
     #[serde(default)]
     pub tracks: Vec<ImportedTrack>,
 }
@@ -260,12 +374,20 @@ pub struct ExportifyDownload {
     pub size: u64,
     pub playlists: u32,
     pub tracks: u32,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub playlist_names: Vec<String>,
+    #[serde(default)]
+    pub has_liked: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportifyDownloads {
     pub folder: String,
+    #[serde(default)]
+    pub custom_folder: bool,
     pub files: Vec<ExportifyDownload>,
 }
 

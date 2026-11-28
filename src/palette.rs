@@ -251,3 +251,55 @@ pub fn wallpaper_palette(image: &DynamicImage) -> crate::models::Palette {
         wallpaper: String::new(),
     }
 }
+
+/// Redimensiona si excede `max_dim`, codifica en JPEG con calidad controlada y
+/// guarda en `target` mediante archivo temporal y renombrado atómico.
+pub fn save_jpeg_thumbnail(
+    target: &std::path::Path,
+    image: DynamicImage,
+    max_dim: u32,
+    quality: u8,
+) {
+    save_jpeg_thumb_ref(target, &image, max_dim, quality);
+}
+
+/// Variante que toma `&DynamicImage` para reutilizar la misma imagen en varios tamaños.
+pub fn save_jpeg_thumb_ref(
+    target: &std::path::Path,
+    image: &DynamicImage,
+    max_dim: u32,
+    quality: u8,
+) {
+    let owned;
+    let rgb = if image.width() > max_dim || image.height() > max_dim {
+        owned = image.resize(max_dim, max_dim, image::imageops::FilterType::CatmullRom);
+        owned.to_rgb8()
+    } else {
+        image.to_rgb8()
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("thumb.jpg");
+    let tmp = target.with_file_name(format!(".{name}.{}.{stamp}.tmp", std::process::id()));
+    let encoded = std::fs::File::create(&tmp).and_then(|file| {
+        let mut writer = std::io::BufWriter::new(file);
+        DynamicImage::ImageRgb8(rgb)
+            .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+                &mut writer,
+                quality,
+            ))
+            .map_err(std::io::Error::other)
+    });
+    if encoded.is_ok() {
+        if std::fs::rename(&tmp, target).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}

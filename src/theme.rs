@@ -162,7 +162,8 @@ pub fn discover(
     }
 
     let total = selected.len();
-    let mut themes: Vec<WallpaperTheme> = Vec::new();
+    let mut themes: Vec<WallpaperTheme> = Vec::with_capacity(total);
+    let mut pending: Vec<(usize, String, PathBuf, u64, u64)> = Vec::new();
     for (index, path) in selected.iter().enumerate() {
         let key = path.to_string_lossy().to_string();
         let meta = fs::metadata(path).ok();
@@ -183,8 +184,39 @@ pub fn discover(
                 }
             }
         }
+        pending.push((index, key, path.clone(), mtime, size));
+    }
 
-        if let Some(theme) = analyze(paths, path, mtime) {
+    if !pending.is_empty() {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let completed = std::sync::atomic::AtomicUsize::new(themes.len());
+        let results: parking_lot::Mutex<Vec<(String, u64, u64, WallpaperTheme)>> =
+            parking_lot::Mutex::new(Vec::with_capacity(pending.len()));
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 4)
+            .min(pending.len());
+        let pending_ref = &pending;
+        let next_ref = &next;
+        let completed_ref = &completed;
+        let results_ref = &results;
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let slot = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((_, key, path, mtime, size)) = pending_ref.get(slot) else {
+                        break;
+                    };
+                    if let Some(theme) = analyze(paths, path, *mtime) {
+                        results_ref.lock().push((key.clone(), *mtime, *size, theme));
+                    }
+                    let done = completed_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    emit_progress(app, done, total, path);
+                });
+            }
+        });
+        for (key, mtime, size, theme) in results.into_inner() {
             cache.entries.insert(
                 key,
                 CacheEntry {
@@ -195,13 +227,10 @@ pub fn discover(
             );
             themes.push(theme);
         }
-        emit_progress(app, index + 1, total, path);
     }
 
-    themes.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    if let Ok(raw) = serde_json::to_string(&cache) {
-        let _ = fs::write(&cache_path, raw);
-    }
+    themes.sort_by_key(|a| a.name.to_lowercase());
+    let _ = paths::write_json_atomic(&cache_path, &cache);
     if let Some(app) = app {
         let _ = app.emit(
             "wallpaper-progress",
@@ -246,21 +275,20 @@ fn emit_progress(app: Option<&AppHandle>, done: usize, total: usize, path: &Path
 
 fn analyze(paths: &Paths, path: &Path, mtime: u64) -> Option<WallpaperTheme> {
     let bytes = fs::read(path).ok()?;
+    let byte_len = bytes.len();
     let image = image::load_from_memory(&bytes).ok()?;
+    drop(bytes);
     let (w, h) = image.dimensions();
     if w < 64 || h < 64 {
         return None;
     }
     let palette: Palette = palette::wallpaper_palette(&image);
-    let key = format!("{}:{}:{}", path.to_string_lossy(), mtime, bytes.len());
+    let key = format!("{}:{}:{}", path.to_string_lossy(), mtime, byte_len);
     let hash = paths::stable_hash(&key);
     let preview_name = format!("wall-{hash:016x}.jpg");
     let preview_path = paths.themes.join(&preview_name);
     if !preview_path.is_file() {
-        let preview = image.resize(900, 900, image::imageops::FilterType::Lanczos3);
-        let _ = preview
-            .to_rgb8()
-            .save_with_format(&preview_path, image::ImageFormat::Jpeg);
+        palette::save_jpeg_thumbnail(&preview_path, image, 960, 84);
     }
     let mut palette = palette;
     palette.wallpaper = paths.wallpaper_url(&preview_name);
@@ -279,7 +307,7 @@ fn theme_name(path: &Path) -> String {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Wallpaper");
-    let mut name = stem.replace('_', " ").replace('-', " ");
+    let mut name = stem.replace(['_', '-'], " ");
     // Quitar prefijos de descarga y números de serie.
     let lower = name.to_lowercase();
     if let Some(pos) = lower.find("konachan com") {
@@ -378,9 +406,8 @@ mod tests {
             session_file: config_dir.join("session.json"),
         };
         let config = Config {
-            folders: Vec::new(),
             wallpaper_dir: Some(images.to_string_lossy().to_string()),
-            download_dir: None,
+            ..Config::default()
         };
         let discovery = discover(&paths, &config, None, true, None);
         assert_eq!(discovery.themes.len(), 1);

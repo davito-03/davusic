@@ -1,6 +1,5 @@
 // Letras en línea con LRCLIB: sincronizadas cuando existen, sin cuenta ni clave.
 use std::fs;
-use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -56,31 +55,22 @@ pub fn fetch(
         }
     }
 
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(18))
-        .connect_timeout(Duration::from_secs(8))
-        .user_agent(format!(
-            "Davusic/{} (local-first music player; lrclib.net)",
-            env!("CARGO_PKG_VERSION")
-        ))
-        .build()
+    let client = crate::net::blocking_client()
         .map_err(|error| format!("No se pudo preparar la búsqueda de letra: {error}"))?;
 
-    let mut result = match get_exact(&client, title, artist, album, duration) {
+    let mut result = match get_exact(client, title, artist, album, duration) {
         Ok(Some(hit)) => hit_to_result(hit),
         Ok(None) => LyricsResult::not_found(),
         Err(error) => return Err(error),
     };
     if !result.found {
-        if let Some(hit) = search_best(&client, title, artist, duration)? {
+        if let Some(hit) = search_best(client, title, artist, duration)? {
             result = hit_to_result(hit);
         }
     }
 
     let _ = fs::create_dir_all(&paths.lyrics);
-    if let Ok(raw) = serde_json::to_string(&result) {
-        let _ = fs::write(&cache_file, raw);
-    }
+    let _ = paths::write_json_atomic(&cache_file, &result);
     Ok(result)
 }
 
@@ -180,7 +170,7 @@ fn search_best(
             (score, hit)
         })
         .collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
     Ok(ranked
         .into_iter()
         .find(|(score, _)| *score >= 20)
@@ -246,10 +236,7 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricsLine> {
         }
         let mut stamps = Vec::new();
         let mut rest = line;
-        loop {
-            let Some(stripped) = rest.strip_prefix('[') else {
-                break;
-            };
+        while let Some(stripped) = rest.strip_prefix('[') {
             let Some(end) = stripped.find(']') else {
                 break;
             };

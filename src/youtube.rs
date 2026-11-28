@@ -377,36 +377,55 @@ fn split_title_artist(title: &str, channel: &str) -> (String, String) {
     (title.to_string(), String::new())
 }
 
-/// Primer artista de una lista «A, B; C». Es el que suele dar nombre al canal.
+/// Primer artista de una lista «A, B; C» o «A feat. B». Es el que suele dar nombre al canal.
 pub fn primary_artist(artist: &str) -> &str {
-    artist.split([',', ';']).next().unwrap_or("").trim()
+    let base = artist.split([',', ';']).next().unwrap_or("").trim();
+    let lower = base.to_ascii_lowercase();
+    for marker in [" feat. ", " ft. ", " featuring ", " feat ", " ft "] {
+        if let Some(idx) = lower.find(marker) {
+            let head = base[..idx].trim();
+            if !head.is_empty() {
+                return head;
+            }
+        }
+    }
+    base
 }
 
-/// Spotify escribe las ediciones como «Título - Remastered 2011». Ese sufijo
-/// casi nunca aparece igual en YouTube, así que se compara el título base.
+/// Extrae el primer artista antes de `&` o `x` si el artista principal es una colaboración.
+fn lead_artist_fallback(artist: &str) -> &str {
+    let base = primary_artist(artist);
+    for sep in [" & ", " x ", " / "] {
+        if let Some((head, _)) = base.split_once(sep) {
+            let head = head.trim();
+            if head.len() >= 2 {
+                return head;
+            }
+        }
+    }
+    base
+}
+
+/// Spotify escribe las ediciones de lanzamiento como «Título - Remastered 2011».
+/// Ese ruido editorial casi nunca aparece igual en YouTube; en cambio variantes
+/// de grabación («Live», «Acoustic», «Remix») sí importan y no se recortan.
 fn core_title(title: &str) -> &str {
-    const EDITION_WORDS: [&str; 22] = [
+    const EDITION_WORDS: [&str; 16] = [
         "remaster",
         "version",
         "versión",
         "edit",
-        "mix",
         "mono",
         "stereo",
         "deluxe",
         "bonus",
         "single",
-        "live",
-        "directo",
-        "acoustic",
-        "acústic",
         "feat",
         "from ",
         "original",
         "anniversary",
-        "demo",
         "explicit",
-        "instrumental",
+        "clean",
         "soundtrack",
     ];
     if let Some((head, rest)) = title.split_once(" - ") {
@@ -448,6 +467,7 @@ pub fn score_candidate(
     let q_title = normalize(core_title(title));
     let q_artist = normalize(artist);
     let q_main = normalize(primary_artist(artist));
+    let q_lead = normalize(lead_artist_fallback(artist));
     let c_title = normalize(&candidate.title);
     let c_channel = normalize(&candidate.channel);
     let mut score: i64 = 0;
@@ -474,11 +494,15 @@ pub fn score_candidate(
         let channel_matches = !c_channel.is_empty()
             && (c_channel.contains(&q_artist)
                 || q_artist.contains(&c_channel)
-                || (!q_main.is_empty() && c_channel.contains(&q_main)));
+                || (!q_main.is_empty() && c_channel.contains(&q_main))
+                || (!q_lead.is_empty() && c_channel.contains(&q_lead)));
         if channel_matches {
             score += 26;
         }
-        if c_title.contains(&q_artist) || (!q_main.is_empty() && c_title.contains(&q_main)) {
+        if c_title.contains(&q_artist)
+            || (!q_main.is_empty() && c_title.contains(&q_main))
+            || (!q_lead.is_empty() && c_title.contains(&q_lead))
+        {
             score += 10;
         }
     }
@@ -663,10 +687,10 @@ pub fn resolve_candidates(
                 out.push(candidate);
             }
         }
-    } else if let Err(error) = general {
-        return Err(error);
+    } else {
+        general?;
     }
-    out.sort_by(|a, b| b.score.cmp(&a.score));
+    out.sort_by_key(|a| std::cmp::Reverse(a.score));
     out.truncate(6);
     Ok(out)
 }
@@ -714,19 +738,13 @@ fn normalize(value: &str) -> String {
             last_space = true;
         }
     }
-    let mut cleaned = out.trim().to_string();
-    for word in [
+    const NOISE: [&str; 9] = [
         "feat", "ft", "official", "video", "audio", "lyrics", "lyric", "hd", "hq",
-    ] {
-        cleaned = cleaned.replace(&format!(" {word} "), " ");
-        if cleaned.starts_with(&format!("{word} ")) {
-            cleaned = cleaned[word.len() + 1..].to_string();
-        }
-        if cleaned.ends_with(&format!(" {word}")) {
-            cleaned.truncate(cleaned.len() - word.len() - 1);
-        }
-    }
-    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+    ];
+    out.split_whitespace()
+        .filter(|word| !NOISE.contains(word))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub fn fetch_flat_playlist(url: &str) -> Result<(String, Vec<ImportedTrack>), String> {
@@ -836,6 +854,7 @@ pub fn fetch_flat_playlist(url: &str) -> Result<(String, Vec<ImportedTrack>), St
             duration,
             uri,
             cover,
+            ..Default::default()
         });
     }
     if tracks.is_empty() {
@@ -1057,12 +1076,13 @@ pub fn is_metadata_only(uri: &str) -> bool {
         || lower.contains("spotify.link")
 }
 
-pub fn prepare_playback(
+pub fn prepare_playback_with_codec(
     paths: &Paths,
     hint: &str,
     title: &str,
     artist: &str,
     duration: f64,
+    codec: &str,
 ) -> Result<PreparedStream, String> {
     let hint = hint.trim();
     let url = if let Some(url) = canonical_watch_url(hint) {
@@ -1074,11 +1094,23 @@ pub fn prepare_playback(
     } else {
         resolve_url(paths, title, artist, duration)?
     };
-    fetch_audio(paths, &url)
+    fetch_audio_with_codec(paths, &url, codec)
 }
 
 /// Resuelve una canción a su enlace de YouTube, recordando el resultado para
-/// no repetir la búsqueda la próxima vez.
+/// no repetir la búsqueda la próxima vez. Un cerrojo por clave evita búsquedas
+/// duplicadas si la precarga y el usuario piden la misma pista a la vez.
+static RESOLVE_LOCKS: parking_lot::Mutex<Option<DownloadLocks>> = parking_lot::Mutex::new(None);
+
+fn resolve_lock(key: &str) -> std::sync::Arc<parking_lot::Mutex<()>> {
+    RESOLVE_LOCKS
+        .lock()
+        .get_or_insert_with(Default::default)
+        .entry(key.to_string())
+        .or_default()
+        .clone()
+}
+
 fn resolve_url(paths: &Paths, title: &str, artist: &str, duration: f64) -> Result<String, String> {
     // La interfaz rellena así las pistas sin artista; no debe entrar en la búsqueda.
     let artist = if artist.trim() == "Artista desconocido" {
@@ -1089,6 +1121,12 @@ fn resolve_url(paths: &Paths, title: &str, artist: &str, duration: f64) -> Resul
     if title.trim().is_empty() && artist.trim().is_empty() {
         return Err("No hay título ni enlace para reproducir esta pista.".into());
     }
+    if let Some(id) = cached_match(paths, title, artist) {
+        return Ok(format!("https://www.youtube.com/watch?v={id}"));
+    }
+    let key = match_key(title, artist);
+    let lock = resolve_lock(&key);
+    let _resolving = lock.lock();
     if let Some(id) = cached_match(paths, title, artist) {
         return Ok(format!("https://www.youtube.com/watch?v={id}"));
     }
@@ -1113,7 +1151,7 @@ fn matches_file(paths: &Paths) -> PathBuf {
     paths.cache_dir.join("matches.json")
 }
 
-fn match_key(title: &str, artist: &str) -> String {
+pub fn match_key(title: &str, artist: &str) -> String {
     format!(
         "{}|{}",
         normalize(primary_artist(artist)),
@@ -1140,27 +1178,36 @@ pub fn cached_match(paths: &Paths, title: &str, artist: &str) -> Option<String> 
     with_matches(paths, |map| map.get(&key).cloned()).filter(|id| is_video_id(id))
 }
 
-pub fn remember_match(paths: &Paths, title: &str, artist: &str, video_id: &str) {
+pub fn remember_match_mem(paths: &Paths, title: &str, artist: &str, video_id: &str) -> bool {
     let key = match_key(title, artist);
     if key.len() < 3 || !is_video_id(video_id) {
-        return;
+        return false;
     }
     with_matches(paths, |map| {
         if map.get(&key).map(String::as_str) == Some(video_id) {
-            return;
+            return false;
         }
         if map.len() >= MAX_MATCHES {
-            map.clear();
+            let mut keep = true;
+            map.retain(|_, _| {
+                keep = !keep;
+                keep
+            });
         }
         map.insert(key, video_id.to_string());
-        if let Ok(raw) = serde_json::to_vec(map) {
-            let file = matches_file(paths);
-            let tmp = file.with_extension("json.tmp");
-            if fs::write(&tmp, raw).is_ok() {
-                let _ = fs::rename(&tmp, &file);
-            }
-        }
-    });
+        true
+    })
+}
+
+pub fn flush_matches(paths: &Paths) {
+    let snapshot = with_matches(paths, |map| map.clone());
+    let _ = paths::write_json_atomic(&matches_file(paths), &snapshot);
+}
+
+pub fn remember_match(paths: &Paths, title: &str, artist: &str, video_id: &str) {
+    if remember_match_mem(paths, title, artist, video_id) {
+        flush_matches(paths);
+    }
 }
 
 /// Olvida las coincidencias en memoria (restablecimiento de fábrica).
@@ -1185,7 +1232,17 @@ fn download_lock(id: &str) -> std::sync::Arc<parking_lot::Mutex<()>> {
         .clone()
 }
 
-fn fetch_audio(paths: &Paths, url: &str) -> Result<PreparedStream, String> {
+fn format_selector_for_codec(codec: &str) -> &'static str {
+    match codec.trim().to_ascii_lowercase().as_str() {
+        "opus" => "bestaudio[acodec^=opus]/bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
+        "m4a" | "aac" => {
+            "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[acodec^=opus]/bestaudio/best"
+        }
+        _ => "bestaudio[ext=m4a]/bestaudio[acodec^=opus]/bestaudio[ext=webm]/bestaudio/best",
+    }
+}
+
+fn fetch_audio_with_codec(paths: &Paths, url: &str, codec: &str) -> Result<PreparedStream, String> {
     let id = video_id(url).unwrap_or_else(|| format!("{:016x}", paths::stable_hash(url)));
     let cover = if video_id(url).is_some() {
         thumbnail_url(&id)
@@ -1211,6 +1268,7 @@ fn fetch_audio(paths: &Paths, url: &str) -> Result<PreparedStream, String> {
     let bin = ytdlp(paths)?;
     let _ = fs::create_dir_all(&paths.streams);
     let template = paths.streams.join("%(id)s.%(ext)s");
+    let format_selector = format_selector_for_codec(codec);
     let output = Command::new(bin)
         .args([
             "--ignore-config",
@@ -1223,7 +1281,7 @@ fn fetch_audio(paths: &Paths, url: &str) -> Result<PreparedStream, String> {
             "--retries",
             "2",
             "-f",
-            "bestaudio[ext=m4a]/bestaudio[acodec^=opus]/bestaudio[ext=webm]/bestaudio/best",
+            format_selector,
             "--print",
             "after_move:filepath",
             "--print",
@@ -1320,7 +1378,7 @@ fn prune_stream_cache(paths: &Paths) {
         let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
         files.push((modified, path, meta.len()));
     }
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
     const MAX_FILES: usize = 80;
     const MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
     let mut kept_bytes = 0u64;
@@ -1440,5 +1498,10 @@ mod tests {
             match_key("Heroes - 2017 Remaster", "David Bowie, Queen"),
             match_key("Heroes", "David Bowie")
         );
+        assert_ne!(
+            match_key("Alive - Acoustic", "Pearl Jam"),
+            match_key("Alive", "Pearl Jam")
+        );
+        assert_eq!(primary_artist("Lúa feat. Berta"), "Lúa");
     }
 }

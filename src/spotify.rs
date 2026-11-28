@@ -1,7 +1,7 @@
 // Cuenta de Spotify mediante OAuth 2.0 + PKCE y la Web API oficial.
 // Davusic nunca lee cookies, tokens ni credenciales de la sesión del navegador.
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -17,6 +17,7 @@ use crate::models::{
     SpotifyStatus,
 };
 use crate::paths::{self, Paths};
+use crate::playlist_import::SpotifyResource;
 
 pub const REDIRECT_URI: &str = "http://127.0.0.1:43827/callback";
 const CALLBACK_PORT: u16 = 43827;
@@ -245,8 +246,8 @@ pub fn login(paths: &Paths, cancel: &AtomicBool) -> Result<SpotifyStatus, String
 
     let result: Result<SpotifyStatus, String> = (|| {
         let client = http_client()?;
-        let token = exchange_code(&client, &client_id, &callback.code, &verifier)?;
-        let profile = fetch_profile(&client, &token.access_token)?;
+        let token = exchange_code(client, &client_id, &callback.code, &verifier)?;
+        let profile = fetch_profile(client, &token.access_token)?;
         store.access_token = token.access_token;
         let refresh_token = token
             .refresh_token
@@ -433,7 +434,7 @@ pub fn playlists(paths: &Paths, offset: u32) -> Result<SpotifyPlaylistPage, Stri
     let mut store = connected_store(paths)?;
     let client = http_client()?;
     let path = format!("/me/playlists?limit={PAGE_SIZE}&offset={offset}");
-    let data = api_get(paths, &client, &mut store, &path)?;
+    let data = api_get(paths, client, &mut store, &path)?;
     let raw_items = data
         .get("items")
         .and_then(Value::as_array)
@@ -547,7 +548,7 @@ where
     }
     let mut store = connected_store(paths)?;
     let client = http_client()?;
-    let read = read_playlist(paths, &client, &mut store, playlist_id, None, &mut progress)?;
+    let read = read_playlist(paths, client, &mut store, playlist_id, None, &mut progress)?;
     let mut warnings = read.warnings;
     warnings.push(METADATA_NOTE.into());
     let bundle = ImportBundle {
@@ -557,6 +558,33 @@ where
         cover: read.cover,
     };
     crate::playlist_import::finish(bundle)
+}
+
+/// Importa un subconjunto elegido de playlists de Spotify en paralelo.
+pub fn import_playlists<F>(
+    paths: &Paths,
+    playlist_ids: &[String],
+    progress: F,
+) -> Result<ImportBundle, String>
+where
+    F: FnMut(u32, u32, &str) + Send,
+{
+    let clean_ids: Vec<String> = playlist_ids
+        .iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| valid_playlist_id(id))
+        .collect();
+    if clean_ids.is_empty() {
+        return Err("Elige al menos una playlist válida de Spotify.".into());
+    }
+    let summaries: Vec<SpotifyPlaylistSummary> = clean_ids
+        .into_iter()
+        .map(|id| SpotifyPlaylistSummary {
+            id,
+            ..Default::default()
+        })
+        .collect();
+    import_playlist_summaries(paths, &summaries, false, "Spotify · Selección", progress)
 }
 
 /// Lee una playlist con la Web API y, si Spotify no deja (listas seguidas,
@@ -585,7 +613,12 @@ where
         if !summary.name.trim().is_empty() {
             playlist.name = summary.name.clone();
         }
+        if playlist.cover.is_empty() && !summary.image.is_empty() {
+            playlist.cover = summary.image.clone();
+        }
     }
+    playlist.source_id = playlist_id.to_string();
+    playlist.partial = expected > visible || visible >= 95;
     let scope = if expected > visible {
         format!("las {visible} primeras pistas de {expected}")
     } else {
@@ -597,10 +630,8 @@ where
         playlist.name
     );
     Ok(ReadPlaylist {
+        cover: playlist.cover.clone(),
         playlist,
-        cover: known
-            .map(|summary| summary.image.clone())
-            .unwrap_or_default(),
         warnings: vec![warning],
     })
 }
@@ -618,7 +649,7 @@ where
 {
     // El listado de la cuenta ya trae nombre, descripción y total: con él se
     // ahorra una petición por playlist al importar la biblioteca entera.
-    let (name, description, total, cover) = match known {
+    let (name, description, total, cover) = match known.filter(|s| !s.name.trim().is_empty()) {
         Some(summary) => (
             summary.name.clone(),
             summary.description.clone(),
@@ -678,6 +709,9 @@ where
             name,
             description,
             source: "spotify".into(),
+            source_id: playlist_id.to_string(),
+            cover: cover.clone(),
+            partial: false,
             tracks,
         },
         cover,
@@ -685,19 +719,22 @@ where
     })
 }
 
-pub fn import_saved<F>(paths: &Paths, mut progress: F) -> Result<ImportBundle, String>
+fn read_saved_playlist<F>(
+    paths: &Paths,
+    client: &reqwest::blocking::Client,
+    store: &mut Store,
+    mut progress: F,
+) -> Result<ReadPlaylist, String>
 where
     F: FnMut(u32, u32),
 {
-    let mut store = connected_store(paths)?;
-    let client = http_client()?;
     let mut tracks = Vec::new();
     let mut offset = 0u32;
     let mut total = 0u32;
     let mut skipped = 0usize;
     loop {
         let path = format!("/me/tracks?limit={PAGE_SIZE}&offset={offset}");
-        let page = api_get(paths, &client, &mut store, &path)?;
+        let page = api_get(paths, client, store, &path)?;
         if let Some(value) = page.get("total").and_then(Value::as_u64) {
             total = value.min(u32::MAX as u64) as u32;
         }
@@ -728,42 +765,205 @@ where
                 .into(),
         );
     }
-    let mut warnings = vec![METADATA_NOTE.to_string()];
+    let mut warnings = Vec::new();
     if skipped > 0 {
         warnings.push(format!(
             "Se omitieron {skipped} elementos que no eran canciones."
         ));
     }
-    let bundle = ImportBundle {
-        playlists: vec![ImportedPlaylist {
+    Ok(ReadPlaylist {
+        playlist: ImportedPlaylist {
             id: String::new(),
             name: "Me gusta · Spotify".into(),
             description: "Canciones guardadas en tu biblioteca de Spotify.".into(),
             source: "spotify".into(),
+            source_id: "liked".into(),
+            cover: String::new(),
+            partial: false,
             tracks,
-        }],
+        },
+        cover: String::new(),
+        warnings,
+    })
+}
+
+pub fn import_saved<F>(paths: &Paths, progress: F) -> Result<ImportBundle, String>
+where
+    F: FnMut(u32, u32),
+{
+    let mut store = connected_store(paths)?;
+    let client = http_client()?;
+    let read = read_saved_playlist(paths, client, &mut store, progress)?;
+    let mut warnings = read.warnings;
+    warnings.push(METADATA_NOTE.into());
+    let bundle = ImportBundle {
+        playlists: vec![read.playlist],
         warnings,
         origin: "Spotify · Me gusta".into(),
-        cover: String::new(),
+        cover: read.cover,
     };
     crate::playlist_import::finish(bundle)
 }
 
 pub fn import_url(paths: &Paths, url: &str) -> Result<ImportBundle, String> {
-    let id = crate::playlist_import::extract_spotify_playlist_id(url)
-        .ok_or_else(|| "No reconozco ese enlace de playlist de Spotify.".to_string())?;
-    import_playlist(paths, &id, |_, _| {})
+    let resource = crate::playlist_import::extract_spotify_resource(url)
+        .ok_or_else(|| "No reconozco ese enlace de Spotify.".to_string())?;
+    match resource {
+        SpotifyResource::Playlist(id) => import_playlist(paths, &id, |_, _| {}),
+        SpotifyResource::Album(id) => import_album(paths, &id),
+        SpotifyResource::Track(id) => import_track(paths, &id),
+    }
 }
 
-/// Playlists que se leen a la vez al importar la biblioteca entera. Tres es
-/// rápido sin acercarse al límite de peticiones de Spotify.
+fn import_album(paths: &Paths, album_id: &str) -> Result<ImportBundle, String> {
+    if !valid_playlist_id(album_id) {
+        return Err("El identificador del álbum de Spotify no es válido.".into());
+    }
+    let mut store = connected_store(paths)?;
+    let client = http_client()?;
+    let album = api_get(paths, client, &mut store, &format!("/albums/{album_id}"))?;
+    let name = album
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Álbum de Spotify")
+        .to_string();
+    let cover = album
+        .pointer("/images/1/url")
+        .or_else(|| album.pointer("/images/0/url"))
+        .and_then(Value::as_str)
+        .filter(|url| url.starts_with("https://"))
+        .unwrap_or("")
+        .to_string();
+    let year = parse_release_year(album.get("release_date").and_then(Value::as_str));
+    let album_artist = album
+        .get("artists")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|a| a.get("name").and_then(Value::as_str))
+                .filter(|s| !s.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+
+    let mut tracks = Vec::new();
+    let mut offset = 0u32;
+    let mut total = album
+        .pointer("/tracks/total")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    let initial_items = album
+        .pointer("/tracks/items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut push_album_items = |items: &[Value]| {
+        for item in items {
+            if let Some(mut track) = imported_track_from_container(item) {
+                if track.album.is_empty() {
+                    track.album = name.clone();
+                }
+                if track.artist.is_empty() {
+                    track.artist = album_artist.clone();
+                }
+                if track.cover.is_empty() {
+                    track.cover = cover.clone();
+                }
+                if track.year.is_none() {
+                    track.year = year;
+                }
+                tracks.push(track);
+            }
+        }
+    };
+    push_album_items(&initial_items);
+    offset = offset.saturating_add(initial_items.len() as u32);
+    while offset < total && !initial_items.is_empty() {
+        let page = api_get(
+            paths,
+            client,
+            &mut store,
+            &format!("/albums/{album_id}/tracks?limit={PAGE_SIZE}&offset={offset}"),
+        )?;
+        if let Some(t) = page.get("total").and_then(Value::as_u64) {
+            total = t.min(u32::MAX as u64) as u32;
+        }
+        let items = page
+            .get("items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if items.is_empty() {
+            break;
+        }
+        push_album_items(&items);
+        offset = offset.saturating_add(items.len() as u32);
+    }
+    if tracks.is_empty() {
+        return Err("Spotify no devolvió canciones para este álbum.".into());
+    }
+    let bundle = ImportBundle {
+        playlists: vec![ImportedPlaylist {
+            id: String::new(),
+            name,
+            description: if album_artist.is_empty() {
+                "Álbum importado desde Spotify.".into()
+            } else {
+                format!("{album_artist} · Álbum de Spotify.")
+            },
+            source: "spotify".into(),
+            source_id: album_id.to_string(),
+            cover: cover.clone(),
+            partial: false,
+            tracks,
+        }],
+        warnings: vec![METADATA_NOTE.into()],
+        origin: "Spotify · Álbum".into(),
+        cover,
+    };
+    crate::playlist_import::finish(bundle)
+}
+
+fn import_track(paths: &Paths, track_id: &str) -> Result<ImportBundle, String> {
+    if !valid_playlist_id(track_id) {
+        return Err("El identificador de la canción de Spotify no es válido.".into());
+    }
+    let mut store = connected_store(paths)?;
+    let client = http_client()?;
+    let raw = api_get(paths, client, &mut store, &format!("/tracks/{track_id}"))?;
+    let track = imported_track_from_container(&raw)
+        .ok_or_else(|| "Spotify no devolvió datos legibles para esta canción.".to_string())?;
+    let cover = track.cover.clone();
+    let title = track.title.clone();
+    let bundle = ImportBundle {
+        playlists: vec![ImportedPlaylist {
+            id: String::new(),
+            name: title,
+            description: "Canción importada desde Spotify.".into(),
+            source: "spotify".into(),
+            source_id: track_id.to_string(),
+            cover: cover.clone(),
+            partial: false,
+            tracks: vec![track],
+        }],
+        warnings: vec![METADATA_NOTE.into()],
+        origin: "Spotify · Canción".into(),
+        cover,
+    };
+    crate::playlist_import::finish(bundle)
+}
+
+/// Playlists que se leen a la vez al importar varias o la biblioteca entera.
+/// Tres es rápido sin acercarse al límite de peticiones de Spotify.
 const LIBRARY_WORKERS: usize = 3;
 
-pub fn import_library<F>(paths: &Paths, mut progress: F) -> Result<ImportBundle, String>
+pub fn import_library<F>(paths: &Paths, progress: F) -> Result<ImportBundle, String>
 where
     F: FnMut(u32, u32, &str) + Send,
 {
-    let mut imported = Vec::new();
     let mut warnings = Vec::new();
     let mut offset = 0u32;
     let mut listed = Vec::new();
@@ -779,63 +979,102 @@ where
             break;
         }
     }
-
-    let steps = listed.len() as u32 + 1;
-    progress(0, steps, "Me gusta");
-    match import_saved(paths, |_, _| {}) {
-        Ok(mut saved) => imported.append(&mut saved.playlists),
-        Err(error) => warnings.push(format!("Me gusta: {error}")),
+    let mut bundle =
+        import_playlist_summaries(paths, &listed, true, "Spotify · Exportar todas", progress)?;
+    if !warnings.is_empty() {
+        warnings.append(&mut bundle.warnings);
+        bundle.warnings = warnings;
     }
-    progress(1, steps, "Me gusta");
+    Ok(bundle)
+}
 
-    // Renueva el token una sola vez antes de repartir el trabajo.
+fn import_playlist_summaries<F>(
+    paths: &Paths,
+    listed: &[SpotifyPlaylistSummary],
+    include_saved: bool,
+    origin: &str,
+    mut progress: F,
+) -> Result<ImportBundle, String>
+where
+    F: FnMut(u32, u32, &str) + Send,
+{
+    let mut imported = Vec::new();
+    let mut warnings = Vec::new();
     let client = http_client()?;
     let mut store = connected_store(paths)?;
-    ensure_access_token(paths, &client, &mut store)?;
+    ensure_access_token(paths, client, &mut store)?;
 
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let finished = std::sync::atomic::AtomicU32::new(1);
-    let results: parking_lot::Mutex<Vec<Option<Result<ReadPlaylist, String>>>> =
-        parking_lot::Mutex::new((0..listed.len()).map(|_| None).collect());
-    let progress = parking_lot::Mutex::new(&mut progress);
-    std::thread::scope(|scope| {
-        for _ in 0..LIBRARY_WORKERS.min(listed.len()) {
-            scope.spawn(|| {
-                let mut store = store.clone();
-                loop {
-                    let index = next.fetch_add(1, Ordering::SeqCst);
-                    let Some(summary) = listed.get(index) else {
-                        break;
-                    };
-                    let result = read_playlist(
-                        paths,
-                        &client,
-                        &mut store,
-                        &summary.id,
-                        Some(summary),
-                        &mut |_, _| {},
-                    );
-                    results.lock()[index] = Some(result);
-                    let done = finished.fetch_add(1, Ordering::SeqCst) + 1;
-                    let label = if summary.name.is_empty() {
-                        "Playlist de Spotify"
-                    } else {
-                        summary.name.as_str()
-                    };
-                    (*progress.lock())(done, steps, label);
-                }
-            });
-        }
-    });
-
-    for (summary, result) in listed.iter().zip(results.into_inner()) {
-        match result {
-            Some(Ok(mut read)) => {
-                imported.push(read.playlist);
-                warnings.append(&mut read.warnings);
+    let steps = listed.len() as u32 + if include_saved { 1 } else { 0 };
+    if include_saved {
+        progress(0, steps.max(1), "Me gusta");
+        match read_saved_playlist(paths, client, &mut store, |done, total| {
+            let label = if total > 0 {
+                format!("Me gusta ({done}/{total})")
+            } else {
+                "Me gusta".into()
+            };
+            progress(0, steps.max(1), &label);
+        }) {
+            Ok(mut saved) => {
+                imported.push(saved.playlist);
+                warnings.append(&mut saved.warnings);
             }
-            Some(Err(error)) => warnings.push(format!("{}: {error}", summary.name)),
-            None => warnings.push(format!("{}: no se llegó a leer.", summary.name)),
+            Err(error) => warnings.push(format!("Me gusta: {error}")),
+        }
+        progress(1, steps.max(1), "Me gusta");
+    }
+
+    if !listed.is_empty() {
+        let base_done = if include_saved { 1 } else { 0 };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let finished = std::sync::atomic::AtomicU32::new(base_done);
+        let results: parking_lot::Mutex<Vec<Option<Result<ReadPlaylist, String>>>> =
+            parking_lot::Mutex::new((0..listed.len()).map(|_| None).collect());
+        let progress = parking_lot::Mutex::new(&mut progress);
+        std::thread::scope(|scope| {
+            for _ in 0..LIBRARY_WORKERS.min(listed.len()) {
+                scope.spawn(|| {
+                    let mut store = store.clone();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::SeqCst);
+                        let Some(summary) = listed.get(index) else {
+                            break;
+                        };
+                        let result = read_playlist(
+                            paths,
+                            client,
+                            &mut store,
+                            &summary.id,
+                            Some(summary),
+                            &mut |_, _| {},
+                        );
+                        results.lock()[index] = Some(result);
+                        let done = finished.fetch_add(1, Ordering::SeqCst) + 1;
+                        let label = if summary.name.is_empty() {
+                            "Playlist de Spotify"
+                        } else {
+                            summary.name.as_str()
+                        };
+                        (*progress.lock())(done, steps.max(1), label);
+                    }
+                });
+            }
+        });
+
+        for (summary, result) in listed.iter().zip(results.into_inner()) {
+            let fallback_name = if summary.name.is_empty() {
+                summary.id.as_str()
+            } else {
+                summary.name.as_str()
+            };
+            match result {
+                Some(Ok(mut read)) => {
+                    imported.push(read.playlist);
+                    warnings.append(&mut read.warnings);
+                }
+                Some(Err(error)) => warnings.push(format!("{fallback_name}: {error}")),
+                None => warnings.push(format!("{fallback_name}: no se llegó a leer.")),
+            }
         }
     }
 
@@ -843,11 +1082,21 @@ where
         return Err("No se pudieron leer playlists ni Me gusta de esta cuenta de Spotify.".into());
     }
     warnings.push(METADATA_NOTE.into());
+    let cover = imported
+        .iter()
+        .find_map(|p| {
+            if p.cover.is_empty() {
+                None
+            } else {
+                Some(p.cover.clone())
+            }
+        })
+        .unwrap_or_default();
     let bundle = ImportBundle {
         playlists: imported,
         warnings,
-        origin: "Spotify · Exportar todas".into(),
-        cover: String::new(),
+        origin: origin.into(),
+        cover,
     };
     crate::playlist_import::finish(bundle)
 }
@@ -941,6 +1190,17 @@ fn connected_store(paths: &Paths) -> Result<Store, String> {
     Ok(store)
 }
 
+fn parse_release_year(value: Option<&str>) -> Option<u32> {
+    let raw = value?.trim();
+    if raw.len() < 4 {
+        return None;
+    }
+    raw.get(..4)?
+        .parse::<u32>()
+        .ok()
+        .filter(|y| (1900..=2100).contains(y))
+}
+
 fn imported_track_from_container(container: &Value) -> Option<ImportedTrack> {
     let track = container
         .get("item")
@@ -980,11 +1240,38 @@ fn imported_track_from_container(container: &Value) -> Option<ImportedTrack> {
         .and_then(Value::as_f64)
         .unwrap_or(0.0)
         / 1000.0;
+    let spotify_uri = track
+        .get("uri")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            track
+                .pointer("/external_urls/spotify")
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .to_string();
     let uri = track
         .pointer("/external_urls/spotify")
         .and_then(Value::as_str)
         .or_else(|| track.get("uri").and_then(Value::as_str))
         .unwrap_or("")
+        .to_string();
+    let year = parse_release_year(track.pointer("/album/release_date").and_then(Value::as_str));
+    let track_number = track
+        .get("track_number")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v > 0);
+    let disc_number = track
+        .get("disc_number")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v > 0);
+    let isrc = track
+        .pointer("/external_ids/isrc")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
         .to_string();
     // Las imágenes vienen de mayor a menor (640, 300, 64 px): la mediana basta.
     let cover = track
@@ -1002,21 +1289,19 @@ fn imported_track_from_container(container: &Value) -> Option<ImportedTrack> {
         duration,
         uri,
         cover,
+        year,
+        genre: String::new(),
+        track_number,
+        disc_number,
+        isrc,
+        spotify_uri,
     })
 }
 
 // ---------- Web API ----------
 
-fn http_client() -> Result<reqwest::blocking::Client, String> {
-    crate::net::blocking_client_builder()
-        .timeout(Duration::from_secs(30))
-        .connect_timeout(Duration::from_secs(12))
-        .user_agent(format!(
-            "Davusic/{} ({}; local-first music player)",
-            env!("CARGO_PKG_VERSION"),
-            crate::platform::os_name()
-        ))
-        .build()
+fn http_client() -> Result<&'static reqwest::blocking::Client, String> {
+    crate::net::blocking_client()
         .map_err(|error| format!("No se pudo preparar la conexión con Spotify: {error}"))
 }
 
@@ -1104,7 +1389,7 @@ fn ensure_access_token(
         .form(&[
             ("grant_type", "refresh_token"),
             ("refresh_token", &store.refresh_token),
-            ("client_id", &effective_client_id(store).to_string()),
+            ("client_id", effective_client_id(store)),
         ])
         .send()
         .map_err(|error| format!("No se pudo renovar la sesión de Spotify: {error}"))?;
@@ -1167,9 +1452,10 @@ fn token_expiry(expires_in: i64) -> i64 {
 
 fn random_token(bytes: usize) -> Result<String, String> {
     let mut buffer = vec![0u8; bytes];
-    File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut buffer))
-        .map_err(|error| format!("No se pudo generar un secreto seguro: {error}"))?;
+    rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut buffer)
+        .map_err(|_| "No se pudo generar un secreto seguro.".to_string())?;
     Ok(base64_url(&buffer))
 }
 
@@ -1181,7 +1467,7 @@ fn pkce_challenge(verifier: &str) -> String {
 
 fn base64_url(data: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0];
         let b1 = chunk.get(1).copied().unwrap_or(0);
@@ -1265,7 +1551,7 @@ fn respond(stream: &mut TcpStream, status: u16, title: &str, message: &str) {
     let header = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\n\
          Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        body.as_bytes().len()
+        body.len()
     );
     let _ = stream.write_all(header.as_bytes());
     let _ = stream.write_all(body.as_bytes());
@@ -1370,6 +1656,15 @@ mod tests {
         });
         let track = imported_track_from_container(&item).expect("pista");
         assert_eq!(track.cover, "https://i.scdn.co/image/mediana");
+    }
+
+    #[test]
+    fn random_token_generates_url_safe_entropy() {
+        let token = random_token(32).expect("debería generar entropía");
+        assert!(token.len() >= 40);
+        assert!(token
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'));
     }
 
     #[test]

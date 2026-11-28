@@ -57,7 +57,7 @@ impl Paths {
             .unwrap_or_else(|| PathBuf::from("."))
             .join("davusic");
         let cache_dir = dirs::cache_dir()
-            .unwrap_or_else(|| std::env::temp_dir())
+            .unwrap_or_else(std::env::temp_dir)
             .join("davusic");
         let data_dir = dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
@@ -145,6 +145,10 @@ impl Paths {
     pub fn is_theme_file(&self, name: &str) -> Option<PathBuf> {
         safe_join(&self.themes, name)
     }
+
+    pub fn exportify_inbox(&self) -> PathBuf {
+        self.cache_dir.join("exportify-inbox")
+    }
 }
 
 fn safe_join(root: &Path, name: &str) -> Option<PathBuf> {
@@ -196,6 +200,58 @@ pub fn stable_hash(value: &str) -> u64 {
 
 pub fn stable_id(prefix: &str, key: &str) -> String {
     format!("local-{prefix}-{:016x}", stable_hash(key))
+}
+
+/// Pasa a minúsculas y quita acentos latinos habituales para comparaciones estables.
+pub fn fold_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.trim().chars().flat_map(char::to_lowercase) {
+        let folded = match ch {
+            'á' | 'à' | 'ä' | 'â' | 'ã' | 'å' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' | 'õ' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'ñ' => 'n',
+            'ç' => 'c',
+            'ý' | 'ÿ' => 'y',
+            other => other,
+        };
+        out.push(folded);
+    }
+    out
+}
+
+/// Serializa y escribe un JSON de forma atómica (archivo temporal en la misma
+/// carpeta + renombrado) para evitar cachés o catálogos corruptos ante cierres.
+pub fn write_json_atomic<T: serde::Serialize + ?Sized>(
+    path: &Path,
+    value: &T,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("No se pudo crear la carpeta de datos: {error}"))?;
+    }
+    let raw = serde_json::to_vec(value)
+        .map_err(|error| format!("No se pudo serializar el archivo: {error}"))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data.json");
+    let tmp = path.with_file_name(format!(".{file_name}.{}.{stamp}.tmp", std::process::id()));
+    if let Err(error) = std::fs::write(&tmp, &raw) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("No se pudo escribir el archivo: {error}"));
+    }
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("No se pudo guardar el archivo: {error}"));
+    }
+    Ok(())
 }
 
 pub fn audio_extension(path: &Path) -> bool {
