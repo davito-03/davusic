@@ -55,6 +55,10 @@
     },
     "android": {
       "minSdkVersion": 26
+    },
+    "iOS": {
+      "minimumSystemVersion": "14.0",
+      "frameworks": ["AVFoundation", "AudioToolbox"]
     }
   }
 }
