@@ -127,9 +127,7 @@ confirmación.
 
 ### Android
 
-Descarga `davusic-android-preview.apk` desde Releases. Es una APK de vista
-previa para **arm64** firmada en modo debug: se instala en la mayoría de móviles
-modernos, pero no sirve para Google Play y no sustituye a la versión de escritorio.
+Descarga `davusic-android.apk` desde Releases. Es una APK **release firmada** para **arm64** con optimización móvil/tablet, reproducción de música local del dispositivo mediante el selector del sistema, importación de listas (ZIP/CSV de Exportify, M3U, texto) y controles multimedia en pantalla bloqueada.
 
 ## Uso rápido
 
@@ -249,7 +247,7 @@ git tag v0.1.2
 git push origin v0.1.2
 ```
 
-La release incluye `.deb`, `.AppImage`, instaladores NSIS/MSI y `davusic-android-preview.apk`. Las compilaciones de Windows y Android se realizan en GitHub Actions, no en local.
+La release incluye `.deb`, `.AppImage`, instaladores NSIS/MSI y `davusic-android.apk`. Las compilaciones de Windows y Android se realizan en GitHub Actions, no en local.
 
 ## Atajos
 

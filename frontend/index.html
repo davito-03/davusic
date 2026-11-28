@@ -440,7 +440,10 @@
     <header class="immersive__top">
       <button class="icon-btn" id="immersiveClose" aria-label="Cerrar reproductor inmersivo"><svg class="ico"><use href="#i-collapse"/></svg></button>
       <span class="eyebrow">AHORA SUENA</span>
-      <button class="icon-btn" id="immersiveMenu" aria-label="Más opciones"><svg class="ico"><use href="#i-more"/></svg></button>
+      <div style="display:flex;gap:8px;justify-self:end">
+        <button class="icon-btn" data-mobile-queue aria-label="Cola" title="Ver cola"><svg class="ico"><use href="#i-queue"/></svg></button>
+        <button class="icon-btn" id="immersiveMenu" aria-label="Más opciones"><svg class="ico"><use href="#i-more"/></svg></button>
+      </div>
     </header>
     <div class="immersive__stage">
       <div class="immersive__art-wrap">

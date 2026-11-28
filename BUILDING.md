@@ -109,23 +109,18 @@ rustup target add \
 cargo tauri android build --apk --ci
 ```
 
-El APK de release sin configurar un keystore queda sin firmar. Para una APK de
-prueba instalable se puede compilar en modo debug:
+Para generar un APK release ligero para arm64 (requiere `gen/android/keystore.properties`):
 
 ```bash
-cargo tauri android build --debug --apk --ci --target aarch64
+cargo tauri android build --apk --ci --target aarch64
 ```
 
-La CI publica una APK de **vista previa para arm64** (la arquitectura de la mayoría de móviles actuales). Antes de distribuir en Google Play
-hay que crear un keystore, configurar `gen/android/keystore.properties` y añadir
-la configuración de firma en `gen/android/app/build.gradle.kts`.
+La CI publica **`davusic-android.apk`** compilado en modo `release` con R8, recorte de recursos y firmado con el keystore configurado en los secretos del repositorio.
 
-### Límites actuales de Android
+### Particularidades en Android
 
-- No se ejecuta `yt-dlp`: no hay streaming de YouTube.
-- No hay MPRIS ni integración con controles multimedia del sistema.
-- No hay selector de carpetas/SAF para importar música local.
-- La app abre con la biblioteca de demostración para poder evaluar la interfaz.
+- No se ejecuta `yt-dlp`: no hay descarga/streaming externo mediante binarios CLI.
+- La música local del dispositivo se selecciona con el selector nativo del sistema (SAF / `<input type="file">`), y la reproducción usa el códec hardware del sistema con soporte de `MediaSession`.
 
 La versión de escritorio (Linux y Windows) conserva toda la funcionalidad.
 

@@ -868,7 +868,10 @@ function setDemoLibrary(demo) {
 }
 
 function setLocalLibrary(lib) {
-  state.local = normalizeLibrary(lib);
+  const blobTracks = (state.local.tracks || []).filter((t) => t && t.source === 'blob');
+  const next = normalizeLibrary(lib);
+  if (blobTracks.length) next.tracks = [...next.tracks, ...blobTracks];
+  state.local = next;
   rebuildLibrary();
 }
 
@@ -906,9 +909,11 @@ function rebuildLibrary() {
     return { ...a, track_ids: ids };
   }) : [];
   const localArtists = local.artists.map((a) => ({ ...a, source: 'local' }));
+  const blobTracks = (local.tracks || []).filter((t) => t && t.source === 'blob');
+  const blobCols = blobTracks.length ? collectionsFromStream(blobTracks) : { albums: [], artists: [] };
   const streamCols = collectionsFromStream(streamTracks);
-  state.albums = [...demoAlbums, ...localAlbums, ...streamCols.albums];
-  state.artists = [...demoArtists, ...localArtists, ...streamCols.artists];
+  state.albums = [...demoAlbums, ...localAlbums, ...blobCols.albums, ...streamCols.albums];
+  state.artists = [...demoArtists, ...localArtists, ...blobCols.artists, ...streamCols.artists];
   state.albumsById = new Map(state.albums.map((a) => [a.id, a]));
   state.artistsById = new Map(state.artists.map((a) => [a.id, a]));
 
@@ -1234,17 +1239,21 @@ const nativeAudio = {
 };
 
 let activeEngine = null;
+function usesBrowserAudio(track) {
+  if (!track) return MOBILE_PREVIEW;
+  return track.source === 'demo' || track.source === 'blob' || MOBILE_PREVIEW || String(track.src || '').startsWith('blob:');
+}
 const deviceAudio = {
   load(track) {
-    activeEngine = track.source === 'demo' ? browserAudio : nativeAudio;
+    activeEngine = usesBrowserAudio(track) ? browserAudio : nativeAudio;
     return activeEngine.load(track);
   },
-  pause() { return (activeEngine || nativeAudio).pause(); },
-  resume() { return (activeEngine || nativeAudio).resume(); },
-  stop() { return (activeEngine || nativeAudio).stop(); },
-  seek(seconds) { return (activeEngine || nativeAudio).seek(seconds); },
-  volume(value) { return (activeEngine || nativeAudio).volume(value); },
-  read() { return (activeEngine || nativeAudio).read(); },
+  pause() { return (activeEngine || (MOBILE_PREVIEW ? browserAudio : nativeAudio)).pause(); },
+  resume() { return (activeEngine || (MOBILE_PREVIEW ? browserAudio : nativeAudio)).resume(); },
+  stop() { return (activeEngine || (MOBILE_PREVIEW ? browserAudio : nativeAudio)).stop(); },
+  seek(seconds) { return (activeEngine || (MOBILE_PREVIEW ? browserAudio : nativeAudio)).seek(seconds); },
+  volume(value) { return (activeEngine || (MOBILE_PREVIEW ? browserAudio : nativeAudio)).volume(value); },
+  read() { return (activeEngine || (MOBILE_PREVIEW ? browserAudio : nativeAudio)).read(); },
 };
 
 const engine = IS_TAURI ? deviceAudio : browserAudio;
@@ -2516,9 +2525,52 @@ function updatePlayerUI() {
   if (els.immersive && !els.immersive.hidden) updateImmersive();
   updatePlaybackClasses();
   resetProgressDomCache();
+  syncMediaSession();
 
   if (track) document.title = `${track.title} · ${track.artist} — Davusic`;
   else document.title = viewTitle();
+}
+
+let mediaSessionBound = false;
+function setupMediaSession() {
+  if (mediaSessionBound || typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+  mediaSessionBound = true;
+  const ms = navigator.mediaSession;
+  const bind = (action, fn) => {
+    try { ms.setActionHandler(action, fn); } catch (_) {}
+  };
+  bind('play', () => { if (!state.player.playing) togglePlay(); });
+  bind('pause', () => { if (state.player.playing) togglePlay(); });
+  bind('previoustrack', () => previousTrack());
+  bind('nexttrack', () => nextTrack(true));
+  bind('seekto', (details) => {
+    if (details && Number.isFinite(details.seekTime)) seekTo(details.seekTime);
+  });
+}
+
+function syncMediaSession() {
+  if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+  try {
+    const ms = navigator.mediaSession;
+    const track = currentTrack();
+    if (!track) {
+      ms.playbackState = 'none';
+      return;
+    }
+    if (typeof window.MediaMetadata === 'function') {
+      const art = coverSrc(track);
+      const artwork = art && /^https?:|^data:image\/(png|jpeg|webp)/i.test(art)
+        ? [{ src: art, sizes: '512x512', type: 'image/png' }]
+        : [];
+      ms.metadata = new window.MediaMetadata({
+        title: track.title || 'Davusic',
+        artist: track.artist || '',
+        album: track.album || '',
+        artwork,
+      });
+    }
+    ms.playbackState = state.player.playing ? 'playing' : 'paused';
+  } catch (_) {}
 }
 
 function setPlaying(value) {
@@ -4581,7 +4633,7 @@ function renderSettings() {
       <div class="settings-about__brand">
         <img src="assets/logo.png" alt="">
         <strong>Davusic</strong>
-        <span>v0.1.3</span>
+        <span>v0.1.4</span>
       </div>
       <p>Reproductor local-first pensado para tu escritorio, sin nube propia y sin ruido.</p>
       <div class="privacy-line">${icon('check')}<span>Hecho con Rust, Tauri y cariño por la música</span></div>
@@ -4850,9 +4902,85 @@ async function refreshLibrary(options = {}) {
   }
 }
 
+function parseAudioFilename(name) {
+  const stem = String(name || 'Pista').replace(/\.[^.]+$/, '').replace(/_/g, ' ').trim() || 'Pista local';
+  const parts = stem.split(/\s+[-\u2013\u2014]\s+/);
+  if (parts.length >= 2 && parts[0].trim() && parts[1].trim()) {
+    return { artist: parts[0].trim(), title: parts.slice(1).join(' - ').trim() };
+  }
+  return { artist: 'Archivo del dispositivo', title: stem };
+}
+
+function readBlobDuration(url) {
+  return new Promise((resolve) => {
+    const probe = new Audio();
+    let settled = false;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      probe.removeAttribute('src');
+      probe.load();
+      resolve(Number.isFinite(val) && val > 0 ? val : 0);
+    };
+    probe.preload = 'metadata';
+    probe.addEventListener('loadedmetadata', () => done(probe.duration), { once: true });
+    probe.addEventListener('error', () => done(0), { once: true });
+    window.setTimeout(() => done(0), 2500);
+    probe.src = url;
+  });
+}
+
+function pickLocalAudioFiles() {
+  return new Promise((resolve) => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'audio/*,.mp3,.flac,.ogg,.opus,.m4a,.wav,.aac';
+    input.multiple = true;
+    input.onchange = async () => {
+      const files = [...(input.files || [])];
+      if (!files.length) { resolve(0); return; }
+      let added = 0;
+      for (const file of files) {
+        const blobUrl = URL.createObjectURL(file);
+        const parsed = parseAudioFilename(file.name);
+        const id = `blob-${fnv1a(`${file.name}:${file.size}:${file.lastModified}`)}`;
+        if (state.local.tracks.some((t) => t.id === id)) continue;
+        const duration = await readBlobDuration(blobUrl);
+        state.local.tracks.push(normalizeTrack({
+          id,
+          title: parsed.title,
+          artist: parsed.artist,
+          album: 'Dispositivo',
+          album_artist: parsed.artist,
+          duration,
+          src: blobUrl,
+          path: blobUrl,
+          source: 'blob',
+          format: (file.name.split('.').pop() || 'Audio').toUpperCase(),
+          added_at: Math.floor((file.lastModified || Date.now()) / 1000),
+        }, 'blob'));
+        added += 1;
+      }
+      if (added > 0) {
+        rebuildLibrary();
+        renderSidebar();
+      }
+      resolve(added);
+    };
+    input.click();
+  });
+}
+
 async function importMusicFolder() {
-  if (!IS_TAURI) {
-    toast('La importación de carpetas está disponible en la app de escritorio. En el navegador puedes escuchar la demo incluida.', 'folder-plus', 5200);
+  if (!IS_TAURI || MOBILE_PREVIEW) {
+    closeMenus();
+    closeSheets();
+    closeImportModal(true);
+    const added = await pickLocalAudioFiles();
+    if (added > 0) {
+      toast(`Añadidas <strong>${plural(added, 'canción', 'canciones')}</strong> desde tu dispositivo.`, 'folder-plus', 4200);
+      navigate('library');
+    }
     return;
   }
   closeMenus();
@@ -7417,14 +7545,14 @@ async function copySpotifyRedirect() {
 async function openExternalUrl(url) {
   const target = String(url || '').trim();
   if (!target) return;
-  if (IS_TAURI) {
+  if (IS_TAURI && !MOBILE_PREVIEW) {
     try {
       await inv('open_external', { url: target });
     } catch (error) {
       toast(`No se pudo abrir el enlace. ${esc(spotifyErrorText(error))}`, 'bell', 5000);
     }
   } else {
-    window.open(target, '_blank', 'noopener');
+    window.open(target, '_blank', 'noopener,noreferrer');
   }
 }
 
@@ -7752,15 +7880,16 @@ function renderImportSource() {
   const error = state.import.error ? `<div class="import-warning">${icon('bell')}<span>${esc(state.import.error)}</span></div>` : '';
 
   if (state.import.tab === 'library') {
+    const mobileCopy = IS_MOBILE || MOBILE_PREVIEW;
     return `<div class="import-pane">
       ${warning}${error}
-      <p class="import-pane__lede">Añade una carpeta con archivos de audio. Davusic lee etiquetas, carátulas y duración, pero no mueve ni copia tus archivos originales.</p>
-      <button class="import-source" data-import-source="folder" ${disabled ? 'disabled' : ''}>
+      <p class="import-pane__lede">${mobileCopy ? 'Elige canciones guardadas en tu móvil o tablet. Davusic las reproduce usando el códec del sistema.' : 'Añade una carpeta con archivos de audio. Davusic lee etiquetas, carátulas y duración, pero no mueve ni copia tus archivos originales.'}</p>
+      <button class="import-source" data-import-source="folder">
         <span class="import-source__icon">${icon('folder-plus')}</span>
-        <span class="import-source__copy"><strong>Añadir carpeta de música</strong><span>MP3, FLAC, OGG, Opus, M4A, WAV y más. Se puede repetir cuando quieras.</span></span>
+        <span class="import-source__copy"><strong>${mobileCopy ? 'Elegir canciones del dispositivo' : 'Añadir carpeta de música'}</strong><span>MP3, FLAC, OGG, Opus, M4A, WAV y más. Se puede repetir cuando quieras.</span></span>
       </button>
       <div class="import-note">${icon('sparkle')} ¿Tienes una playlist? Usa <button class="link-btn" data-import-tab="file">Archivo / ZIP</button>, <button class="link-btn" data-import-tab="exportify">Exportify</button>, <button class="link-btn" data-import-tab="spotify">Spotify</button> o <button class="link-btn" data-import-tab="youtube">YouTube Music</button>.</div>
-      <div class="import-note">${icon('shield')} ${plural(state.local.tracks.length, 'pista local', 'pistas locales')} en ${plural(state.local.folders?.length || 0, 'carpeta', 'carpetas')}. Nada sale de tu equipo.</div>
+      <div class="import-note">${icon('shield')} ${plural(state.local.tracks.length, 'pista local', 'pistas locales')} en memoria o biblioteca. Nada sale de tu equipo.</div>
     </div>`;
   }
 
@@ -8528,9 +8657,45 @@ function handleExportifyDownloadClick(value) {
   if (file) importExportifyDownloads([file.path]);
 }
 
+function pickPlaylistFileWeb(tab) {
+  return new Promise((resolve) => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = '.zip,.csv,.tsv,.json,.m3u,.m3u8,.txt';
+    input.onchange = async () => {
+      const file = input.files && input.files[0];
+      if (!file) { resolve(false); return; }
+      state.import.tab = tab;
+      state.import.step = 'source';
+      state.import.error = '';
+      state.import.loading = true;
+      state.import.loadingMessage = `Leyendo ${file.name}…`;
+      renderImport();
+      try {
+        const buffer = await file.arrayBuffer();
+        const bytes = Array.from(new Uint8Array(buffer));
+        const bundle = await inv('parse_playlist_bytes', { filename: file.name, bytes });
+        handleImportBundle(bundle);
+        resolve(true);
+      } catch (error) {
+        state.import.loading = false;
+        state.import.error = `No se pudo leer el archivo. ${error?.message || error || ''}`;
+        renderImport();
+        toast(`No se pudo importar el archivo. ${esc(error?.message || error || '')}`, 'bell', 5200);
+        resolve(false);
+      }
+    };
+    input.click();
+  });
+}
+
 async function importExportifyFile() {
   if (!IS_TAURI) {
-    toast('Importar archivos está disponible en la app de escritorio.', 'file');
+    toast('Importar archivos está disponible en la app instalada.', 'file');
+    return;
+  }
+  if (MOBILE_PREVIEW) {
+    await pickPlaylistFileWeb('exportify');
     return;
   }
   state.import.tab = 'exportify';
@@ -8580,7 +8745,11 @@ async function importPlaylistPath(path, tab = 'file') {
 
 async function importPlaylistFile() {
   if (!IS_TAURI) {
-    toast('Importar archivos está disponible en la app de escritorio.', 'file');
+    toast('Importar archivos está disponible en la app instalada.', 'file');
+    return;
+  }
+  if (MOBILE_PREVIEW) {
+    await pickPlaylistFileWeb('file');
     return;
   }
   state.import.error = '';
@@ -9551,6 +9720,18 @@ function bindUI() {
     if (state.player.trackId) openAddMenu(state.player.trackId, els.playerAdd);
   });
   els.playerCover?.addEventListener('click', openImmersive);
+  qs('.playerbar__meta')?.addEventListener('click', () => {
+    if (IS_MOBILE || window.innerWidth <= 680) openImmersive();
+  });
+  qs('#immersive')?.addEventListener('click', (event) => {
+    const t = event.target instanceof Element ? event.target : null;
+    if (t?.closest('[data-mobile-queue]')) {
+      setContextTab('queue', true);
+      els.contextPanel?.classList.add('is-open');
+      els.scrim?.classList.add('is-visible');
+    }
+  });
+  setupMediaSession();
   els.muteBtn?.addEventListener('click', toggleMute);
   els.queueBtn?.addEventListener('click', () => toggleContextPanel('queue'));
   els.lyricsBtn?.addEventListener('click', () => toggleContextPanel('lyrics'));
@@ -9690,7 +9871,9 @@ function hydrateState() {
   if (prefs.accent === 'coral' && prefs.theme === 'nocturne') prefs.accent = 'cyan';
   prefs.accent = ACCENTS.some((a) => a.id === prefs.accent) ? prefs.accent : DEFAULT_PREFS.accent;
   prefs.motion = prefs.motion === 'reduced' ? 'reduced' : 'full';
-  prefs.performance = prefs.performance === 'eco' ? 'eco' : 'gpu';
+  prefs.performance = storedPrefs.performance === 'eco' || storedPrefs.performance === 'gpu'
+    ? storedPrefs.performance
+    : (IS_MOBILE ? 'eco' : DEFAULT_PREFS.performance);
   prefs.volume = clamp(Number(prefs.volume), 0, 1);
   if (!Number.isFinite(Number(prefs.volume))) prefs.volume = DEFAULT_PREFS.volume;
   prefs.contextTab = prefs.contextTab === 'lyrics' ? 'lyrics' : 'queue';
@@ -9841,7 +10024,7 @@ async function boot() {
       toast('No se pudo cargar la vista previa. Abre la app de escritorio para importar tu música.', 'bell', 5200);
     }
     if (state.runtime?.mobile) {
-      toast('Davusic para Android está en vista previa: la demo suena, pero la biblioteca local y el streaming llegarán en una próxima versión.', 'shield', 7600);
+      toast('Davusic listo para móvil y tablet: reproduce la demo, carga música de tu dispositivo o importa listas Exportify.', 'shield', 5400);
     }
 
     if (IS_TAURI) {

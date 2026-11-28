@@ -753,6 +753,64 @@ async fn parse_playlist_paths(paths: Vec<String>) -> Result<ImportBundle, String
     .map_err(|error| format!("La importación se interrumpió: {error}"))?
 }
 
+/// Importa una playlist recibida en memoria desde el selector web/SAF (Android).
+#[tauri::command]
+async fn parse_playlist_bytes(
+    state: tauri::State<'_, AppState>,
+    filename: String,
+    bytes: Vec<u8>,
+) -> Result<ImportBundle, String> {
+    if bytes.len() > 32 * 1024 * 1024 {
+        return Err("El archivo es demasiado grande para importarlo de una sola vez.".into());
+    }
+    let ext = Path::new(&filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("csv")
+        .to_ascii_lowercase();
+    let safe_ext = match ext.as_str() {
+        "zip" | "csv" | "tsv" | "json" | "m3u" | "m3u8" | "txt" => ext.as_str(),
+        _ => "csv",
+    };
+    let stem: String = Path::new(&filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("playlist")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    let clean_stem = if stem.trim().is_empty() {
+        "playlist".to_string()
+    } else {
+        stem.trim().to_string()
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_dir = state.paths.cache_dir.join(format!("import-tmp-{stamp}"));
+    let temp_path = temp_dir.join(format!("{clean_stem}.{safe_ext}"));
+    tauri::async_runtime::spawn_blocking(move || {
+        std::fs::create_dir_all(&temp_dir)
+            .map_err(|error| format!("No se pudo preparar la importación temporal: {error}"))?;
+        let parsed = match std::fs::write(&temp_path, &bytes) {
+            Ok(()) => playlist_import::parse_file(&temp_path),
+            Err(error) => Err(format!("No se pudo leer el archivo importado: {error}")),
+        };
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        parsed
+    })
+    .await
+    .map_err(|error| format!("La importación se interrumpió: {error}"))?
+}
+
 fn default_downloads_dir() -> PathBuf {
     dirs::download_dir()
         .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
@@ -1864,6 +1922,7 @@ pub fn run() {
             export_exportify_csv,
             parse_playlist_path,
             parse_playlist_paths,
+            parse_playlist_bytes,
             exportify_downloads,
             choose_exportify_folder,
             reset_exportify_folder,
