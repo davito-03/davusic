@@ -181,9 +181,12 @@ cargo tauri signer generate -w ~/.tauri/davusic-updater.key
   actualizaciones y los usuarios tendrían que reinstalar a mano.
 
 Con los secretos presentes, `build.yml` firma `davusic-linux-x86_64`, el AppImage,
-el `.deb` y los instaladores NSIS/MSI (`cargo tauri signer sign`) y la release
-publica `latest.json`, generado por `scripts/updater-manifest.py`. Sin ellos todo
-compila igual y la app ofrece la descarga desde la release.
+el `.deb` y los instaladores NSIS/MSI (`cargo tauri signer sign --app-version`) y la
+release publica `latest.json`, generado por `scripts/updater-manifest.py`. Sin ellos
+todo compila igual y la app ofrece la descarga desde la release.
+
+`requireSignedVersion` está activado en `tauri.conf.json`: el actualizador rechaza
+firmas sin versión o con una versión distinta de la anunciada en `latest.json`.
 
 Para probar el flujo en local, una compilación de desarrollo acepta
 `DAVUSIC_UPDATE_ENDPOINT` (URL de un `latest.json`) y `DAVUSIC_UPDATE_PUBKEY`;

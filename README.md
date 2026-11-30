@@ -196,7 +196,7 @@ La instalación automática necesita una clave de firma. Se configura una vez:
 2. Copia la clave **pública** (`~/.tauri/davusic-updater.key.pub`) en `plugins.updater.pubkey` de `tauri.conf.json`.
 3. Añade en GitHub → *Settings → Secrets and variables → Actions* los secretos `TAURI_SIGNING_PRIVATE_KEY` (contenido de la clave privada) y `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
 
-A partir del siguiente tag `v*`, `.github/workflows/build.yml` firma el binario suelto, el AppImage, el `.deb` y los instaladores de Windows, y `scripts/updater-manifest.py` publica `latest.json` en la release. Las versiones anteriores a la 0.1.7 no traen el actualizador: esa primera actualización se instala a mano.
+Con eso, cada tag `v*` hace que `.github/workflows/build.yml` firme el binario suelto, el AppImage, el `.deb` y los instaladores de Windows con `cargo tauri signer sign --app-version`, y que `scripts/updater-manifest.py` publique `latest.json` en la release. La app tiene activado `requireSignedVersion`: solo acepta un paquete cuya firma lleve exactamente la versión anunciada, así que un `latest.json` manipulado no puede colar una versión antigua. Este repositorio ya tiene la clave configurada (ID `CF1E0552AC19722F`). Las versiones sin la clave pública incluida (las anteriores a la primera release firmada) se actualizan a mano esa primera vez.
 
 ## Restablecer de fábrica
 

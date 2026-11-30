@@ -475,7 +475,10 @@ mod signed {
 
     fn describe_install_error(raw: &str) -> String {
         let lower = raw.to_ascii_lowercase();
-        if lower.contains("signature") {
+        if lower.contains("signed for version") || lower.contains("signed version") {
+            "La versión anunciada no coincide con la firma del paquete; no se ha instalado nada."
+                .into()
+        } else if lower.contains("signature") {
             "La firma de la actualización no es válida; no se ha instalado nada.".into()
         } else if lower.contains("permission") || lower.contains("denied") {
             format!(
@@ -732,7 +735,8 @@ mod tests {
                 Some(&keys.pk),
                 &keys.sk,
                 std::io::Cursor::new(payload),
-                Some("timestamp:0\tfile:davusic-linux-x86_64"),
+                // Como `cargo tauri signer sign --app-version 99.0.0`.
+                Some("timestamp:0\tfile:davusic-linux-x86_64\tversion:99.0.0"),
                 None,
             )
             .unwrap();
@@ -778,7 +782,11 @@ mod tests {
             let mut context = tauri::test::mock_context(tauri::test::noop_assets());
             context.config_mut().plugins.0.insert(
                 "updater".into(),
-                json!({ "pubkey": pubkey, "endpoints": [format!("{base}/latest.json")] }),
+                json!({
+                    "pubkey": pubkey,
+                    "endpoints": [format!("{base}/latest.json")],
+                    "requireSignedVersion": true
+                }),
             );
             let app = tauri::test::mock_builder()
                 .plugin(tauri_plugin_updater::Builder::new().build())
