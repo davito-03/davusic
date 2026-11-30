@@ -2576,6 +2576,14 @@ body.is-mobile .titlebar__actions { display: none; }
 .queue-item__drag .ico { width: 11px; height: 11px; }
 .queue-item:hover .queue-item__drag { opacity: 0.5; }
 .queue-item__drag:hover { opacity: 1 !important; color: var(--text); }
+.queue-item__remove { flex: 0 0 auto; color: var(--faint); opacity: 0; transition: opacity 120ms, color 120ms; }
+.queue-item:hover .queue-item__remove,
+.queue-item:focus-within .queue-item__remove,
+.queue-item:focus .queue-item__remove { opacity: 0.7; }
+.queue-item__remove:hover, .queue-item__remove:focus-visible { opacity: 1 !important; color: var(--text); }
+.is-mobile .queue-item__remove { opacity: 0.6; width: 32px; height: 32px; }
+.queue-clear { margin-left: 9px; font-size: 8.5px; letter-spacing: 0.02em; text-transform: none; color: var(--muted); }
+.queue-clear:hover { color: var(--accent); }
 .queue-hint { color: var(--faint); font-size: 9px; line-height: 1.6; padding: 14px 3px 4px; border-top: 1px solid var(--line); margin-top: 12px; }
 .queue-hint kbd { margin: 0 2px; }
 
@@ -2761,6 +2769,41 @@ body.is-mobile .titlebar__actions { display: none; }
 .playerbar__tools .icon-btn { width: 30px; height: 30px; }
 .playerbar__tools .icon-btn .ico { width: 16px; height: 16px; }
 .playerbar__tools .icon-btn.is-on { color: var(--accent); }
+.sleep-btn { position: relative; }
+.sleep-btn__badge {
+  position: absolute;
+  top: 0;
+  right: -2px;
+  min-width: 15px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 99px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 7.5px;
+  font-weight: 800;
+  line-height: 14px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+.immersive__top .icon-btn.is-on { color: var(--accent); }
+.sleep-menu { width: 236px; }
+.sleep-menu button.is-active, .sleep-menu button.is-active .ico { color: var(--accent); }
+.sleep-menu__status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 2px 6px;
+  padding: 8px 9px;
+  border-radius: 8px;
+  background: rgba(var(--accent-rgb), 0.09);
+  color: var(--text);
+  font-size: 10px;
+  line-height: 1.35;
+}
+.sleep-menu__status .ico { width: 14px; height: 14px; flex: 0 0 auto; color: var(--accent); }
+.sleep-menu .sleep-menu__cancel { margin-top: 3px; border-top: 1px solid var(--line); border-radius: 0 0 6px 6px; }
 .playing-bars { display: flex; align-items: flex-end; gap: 2px; height: 14px; margin-right: 7px; opacity: 0.55; }
 .playing-bars span { width: 2px; height: 35%; background: var(--accent-2); border-radius: 1px; transform-origin: bottom; }
 .playerbar.is-playing .playing-bars span { animation: playing-bar 1.1s ease-in-out infinite alternate; }
@@ -2843,6 +2886,51 @@ body.is-mobile .titlebar__actions { display: none; }
 }
 .toast .ico { width: 15px; height: 15px; color: var(--accent); flex: 0 0 auto; }
 .toast strong { color: var(--text); font-weight: 650; }
+.toast__action {
+  margin-left: 4px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  background: var(--surface-strong);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+  transition: background 120ms, color 120ms;
+}
+.toast__action:hover, .toast__action:focus-visible { background: var(--surface-hover); color: var(--text); }
+.toast__action + .toast__action { margin-left: 2px; }
+.toast__action--ghost { background: transparent; color: var(--muted); }
+
+/* Actualizaciones */
+#settingsBtn { position: relative; }
+#settingsBtn.has-update::before {
+  content: "";
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--bg);
+}
+.update-card { padding: 13px 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--surface); }
+.update-card.is-available { border-color: rgba(var(--accent-rgb), 0.45); background: rgba(var(--accent-rgb), 0.06); }
+.update-card__head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.update-card__version { font-family: var(--font-mono, ui-monospace, monospace); font-size: 10px; color: var(--muted); padding: 2px 7px; border-radius: 99px; border: 1px solid var(--line); }
+.update-card__status { color: var(--text-soft); font-size: 11px; line-height: 1.45; }
+.update-card__status strong { color: var(--accent); }
+.update-card__hint { margin: 8px 0 0; color: var(--faint); font-size: 10px; line-height: 1.5; }
+.update-card__hint code { font-size: 9.5px; padding: 1px 4px; border-radius: 4px; background: var(--surface-strong); color: var(--text-soft); }
+.update-card .settings-actions { margin-top: 11px; }
+.update-progress { position: relative; height: 4px; margin-top: 11px; border-radius: 99px; background: var(--surface-strong); overflow: hidden; }
+.update-progress span { position: absolute; inset: 0 auto 0 0; border-radius: inherit; background: var(--accent); transition: width 240ms var(--ease-soft); }
+.update-progress.is-indeterminate span { width: 35% !important; animation: update-indeterminate 1.2s ease-in-out infinite; }
+@keyframes update-indeterminate { from { transform: translateX(-100%); } to { transform: translateX(290%); } }
+.update-notes { margin-top: 10px; }
+.update-notes summary { cursor: pointer; color: var(--muted); font-size: 10px; font-weight: 650; }
+.update-notes summary:hover { color: var(--text); }
+.update-notes__body { margin-top: 7px; max-height: 180px; overflow-y: auto; white-space: pre-wrap; color: var(--text-soft); font-size: 10px; line-height: 1.55; }
 .toast--out { animation: toast-out 220ms var(--ease-soft) both; }
 @keyframes toast-in { from { opacity: 0; transform: translateY(8px) scale(0.97); } to { opacity: 1; transform: none; } }
 @keyframes toast-out { to { opacity: 0; transform: translateY(5px) scale(0.98); } }
@@ -3216,10 +3304,11 @@ body.is-mobile .titlebar__actions { display: none; }
 .modal__actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
 .modal__actions .btn { height: 36px; font-size: 10px; }
 
-/* Menú contextual */
+/* Menú contextual: por encima del reproductor inmersivo (700) y del panel de
+   cola en móvil (750); antes «Más opciones» se abría detrás del inmersivo. */
 .track-menu, .add-menu {
   position: fixed;
-  z-index: 550;
+  z-index: 760;
   width: 246px;
   padding: 6px;
   border-radius: 11px;

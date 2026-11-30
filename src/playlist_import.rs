@@ -34,6 +34,9 @@ pub struct ExportTrack {
     pub duration: f64,
     #[serde(default)]
     pub uri: String,
+    /// Ruta local del archivo (solo para M3U8; Exportify no la usa).
+    #[serde(default)]
+    pub path: String,
 }
 
 const EXPORT_HEADER: [&str; 6] = [
@@ -136,6 +139,84 @@ pub fn save_exportify_csv(path: &Path, playlist: &ExportPlaylist) -> Result<(), 
         return Err("La playlist no tiene canciones para exportar.".into());
     }
     write_exportify_csv(path, playlist)
+}
+
+// ---------- M3U8 ----------
+
+/// Texto en una sola línea: un salto de línea dentro del título rompería la lista.
+fn one_line(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Dónde puede encontrar la canción otro reproductor: el archivo local o el
+/// enlace de YouTube. Los enlaces de Spotify solo son metadatos y no sirven.
+fn m3u_location(track: &ExportTrack) -> Option<String> {
+    let path = track.path.trim();
+    if !path.is_empty() && Path::new(path).is_absolute() && !path.contains(['\n', '\r']) {
+        return Some(path.to_string());
+    }
+    let uri = track.uri.trim();
+    if let Some(url) = crate::youtube::canonical_watch_url(uri) {
+        return Some(url);
+    }
+    let lower = uri.to_ascii_lowercase();
+    if (lower.starts_with("https://") || lower.starts_with("http://"))
+        && !crate::youtube::is_metadata_only(uri)
+        && !uri.contains(char::is_whitespace)
+    {
+        return Some(uri.to_string());
+    }
+    None
+}
+
+/// Lista M3U8 extendida (UTF-8) legible por VLC, mpv, foobar2000, Strawberry o
+/// el propio importador de Davusic. Devuelve el texto y cuántas pistas incluye.
+pub fn m3u8_text(playlist: &ExportPlaylist) -> (String, usize) {
+    let mut out = String::from("#EXTM3U\n");
+    let name = one_line(&playlist.name);
+    if !name.is_empty() {
+        out.push_str(&format!("#PLAYLIST:{name}\n"));
+    }
+    let mut written = 0;
+    for track in &playlist.tracks {
+        let Some(location) = m3u_location(track) else {
+            continue;
+        };
+        let title = one_line(&track.title);
+        let artist = one_line(&track.artist);
+        let label = match (artist.is_empty(), title.is_empty()) {
+            (_, true) => continue,
+            (true, false) => title,
+            (false, false) => format!("{artist} - {title}"),
+        };
+        let seconds = if track.duration.is_finite() && track.duration > 0.0 {
+            track.duration.round() as i64
+        } else {
+            -1
+        };
+        out.push_str(&format!("#EXTINF:{seconds},{label}\n{location}\n"));
+        written += 1;
+    }
+    (out, written)
+}
+
+pub fn save_m3u8(path: &Path, playlist: &ExportPlaylist) -> Result<usize, String> {
+    let (text, written) = m3u8_text(playlist);
+    if written == 0 {
+        return Err(
+            "Ninguna canción de esta playlist tiene un archivo local o un enlace de YouTube que otro reproductor pueda abrir."
+                .into(),
+        );
+    }
+    fs::write(path, text.as_bytes())
+        .map_err(|error| format!("No se pudo guardar la lista M3U8: {error}"))?;
+    Ok(written)
 }
 
 fn playlist_name_from_stem(stem: &str) -> String {
@@ -297,19 +378,32 @@ struct ExportifyMeta {
 type DownloadCache = HashMap<std::path::PathBuf, (u64, u64, Option<ExportifyMeta>)>;
 static DOWNLOAD_CACHE: parking_lot::Mutex<Option<DownloadCache>> = parking_lot::Mutex::new(None);
 
-fn is_liked_collection_name(name: &str) -> bool {
-    let folded = paths::fold_text(name);
-    matches!(
-        folded.as_str(),
-        "liked songs"
-            | "liked"
-            | "liked music"
-            | "me gusta"
-            | "canciones que te gustan"
-            | "musica que te gusta"
-            | "me gusta · spotify"
-    ) || folded.starts_with("me gusta")
-        || folded.contains("liked songs")
+/// Nombres con los que Spotify, Exportify o YouTube Music llaman a la lista de
+/// canciones marcadas con «Me gusta».
+///
+/// Basta el nombre exacto o el nombre seguido de un separador («Me gusta ·
+/// Spotify», «Liked Songs (2024)»). Antes valía cualquier nombre que *empezara*
+/// por «me gusta», así que playlists como «Me gustas tú» o «Me gusta el rock» se
+/// fusionaban con los Me gusta y perdían su nombre.
+pub(crate) fn is_liked_collection_name(name: &str) -> bool {
+    const NAMES: [&str; 7] = [
+        "liked songs",
+        "liked music",
+        "liked",
+        "me gusta",
+        "tus me gusta",
+        "canciones que te gustan",
+        "musica que te gusta",
+    ];
+    let folded = paths::fold_text(name).replace('_', " ");
+    let folded = folded.split_whitespace().collect::<Vec<_>>().join(" ");
+    NAMES.iter().any(|base| match folded.strip_prefix(base) {
+        Some("") => true,
+        Some(rest) => rest
+            .trim_start()
+            .starts_with(['·', '-', '–', '—', '(', '[', '|', ':', '/']),
+        None => false,
+    })
 }
 
 fn collect_exportify_candidates(
@@ -1019,7 +1113,13 @@ fn parse_text(content: &str, default_name: &str) -> Vec<ImportedPlaylist> {
         if lower.starts_with("#extinf:") {
             let rest = line["#EXTINF:".len()..].to_string();
             let (duration_text, title) = rest.split_once(',').unwrap_or(("0", &rest));
-            pending_duration = duration_text.trim().parse().unwrap_or(0.0);
+            // `-1` significa «duración desconocida» en M3U extendido.
+            let seconds: f64 = duration_text.trim().parse().unwrap_or(0.0);
+            pending_duration = if seconds.is_finite() {
+                seconds.max(0.0)
+            } else {
+                0.0
+            };
             pending_title = Some(title.trim().to_string());
             continue;
         }
@@ -1036,6 +1136,13 @@ fn parse_text(content: &str, default_name: &str) -> Vec<ImportedPlaylist> {
         }
         if let Some(rest) = line.strip_prefix("#PL:") {
             current_name = rest.trim().to_string();
+            continue;
+        }
+        if lower.starts_with("#playlist:") {
+            let name = line["#PLAYLIST:".len()..].trim();
+            if !name.is_empty() {
+                current_name = name.to_string();
+            }
             continue;
         }
         if line.starts_with('#') || line.starts_with("//") {
@@ -1844,6 +1951,99 @@ mod tests {
     use super::*;
 
     #[test]
+    fn m3u8_export_lists_local_files_and_youtube_links() {
+        let playlist = ExportPlaylist {
+            name: "Viaje\nnocturno".into(),
+            tracks: vec![
+                ExportTrack {
+                    title: "Bajamar".into(),
+                    artist: "Lúa".into(),
+                    duration: 88.4,
+                    path: "/home/ana/Música/Lúa - Bajamar.flac".into(),
+                    ..Default::default()
+                },
+                ExportTrack {
+                    title: "Cromo\r\n(versión)".into(),
+                    artist: "Vera Nox".into(),
+                    duration: 0.0,
+                    uri: "https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RD".into(),
+                    ..Default::default()
+                },
+                ExportTrack {
+                    title: "Solo Spotify".into(),
+                    artist: "Nadie".into(),
+                    uri: "spotify:track:4iV5W9uYEdYUVa79Axb7Rh".into(),
+                    ..Default::default()
+                },
+            ],
+        };
+        let (text, written) = m3u8_text(&playlist);
+        assert_eq!(written, 2);
+        assert_eq!(
+            text,
+            "#EXTM3U\n#PLAYLIST:Viaje nocturno\n\
+             #EXTINF:88,Lúa - Bajamar\n/home/ana/Música/Lúa - Bajamar.flac\n\
+             #EXTINF:-1,Vera Nox - Cromo (versión)\nhttps://www.youtube.com/watch?v=dQw4w9WgXcQ\n"
+        );
+        // El propio importador la vuelve a leer igual.
+        let imported = parse_text(&text, "Por defecto");
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].name, "Viaje nocturno");
+        let tracks = &imported[0].tracks;
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(
+            (tracks[0].artist.as_str(), tracks[0].title.as_str()),
+            ("Lúa", "Bajamar")
+        );
+        assert!((tracks[0].duration - 88.0).abs() < f64::EPSILON);
+        assert_eq!(tracks[1].uri, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        assert_eq!(tracks[1].duration, 0.0, "-1 es duración desconocida");
+    }
+
+    #[test]
+    fn m3u8_export_refuses_playlists_without_playable_entries() {
+        let playlist = ExportPlaylist {
+            name: "Solo metadatos".into(),
+            tracks: vec![ExportTrack {
+                title: "Canción".into(),
+                uri: "https://open.spotify.com/track/4iV5W9uYEdYUVa79Axb7Rh".into(),
+                ..Default::default()
+            }],
+        };
+        let target = std::env::temp_dir().join(format!(
+            "davusic-m3u8-{}-{}.m3u8",
+            std::process::id(),
+            paths::stable_hash("vacía")
+        ));
+        assert!(save_m3u8(&target, &playlist).is_err());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn liked_collections_need_the_exact_name() {
+        for liked in [
+            "Liked Songs",
+            "liked_songs",
+            "Me gusta",
+            "Me Gusta · Spotify",
+            "Liked Songs (2024)",
+            "Canciones que te gustan",
+            "Música que te gusta",
+        ] {
+            assert!(is_liked_collection_name(liked), "{liked}");
+        }
+        for playlist in [
+            "Me gustas tú",
+            "Me gusta el rock",
+            "Me gusta bailar - 2023",
+            "Likedin",
+            "Songs I liked",
+        ] {
+            assert!(!is_liked_collection_name(playlist), "{playlist}");
+        }
+    }
+
+    #[test]
     fn pasted_lists_accept_artist_title_and_title_dot_artist() {
         let bundle = parse_text_pasted(
             "Lúa - Bajamar\n1. Sal y miel · Lúa\n# comentario\n03) Vera Nox — Cromo\n",
@@ -1991,6 +2191,7 @@ Sal y miel,\"Lúa, Berta\",Mareas,spotify:track:def\n";
                     album: "Autopista".into(),
                     duration: 78.0,
                     uri: "spotify:track:via".into(),
+                    ..Default::default()
                 },
                 ExportTrack {
                     title: "Sal y miel".into(),
@@ -1998,6 +2199,7 @@ Sal y miel,\"Lúa, Berta\",Mareas,spotify:track:def\n";
                     album: "Mareas".into(),
                     duration: 64.5,
                     uri: "spotify:track:miel".into(),
+                    ..Default::default()
                 },
             ],
         };
@@ -2033,6 +2235,7 @@ Sal y miel,\"Lúa, Berta\",Mareas,spotify:track:def\n";
                 album: "Autopista".into(),
                 duration: 78.0,
                 uri: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+                ..Default::default()
             }],
         };
         save_exportify_csv(&path, &playlist).expect("el CSV debería escribirse");

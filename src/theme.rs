@@ -404,6 +404,7 @@ mod tests {
             catalog_playlists: config_dir.join("playlists.json"),
             catalog_fonts: config_dir.join("fonts.json"),
             session_file: config_dir.join("session.json"),
+            user_state: config_dir.join("user-state.json"),
         };
         let config = Config {
             wallpaper_dir: Some(images.to_string_lossy().to_string()),

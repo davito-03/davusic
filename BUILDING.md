@@ -164,16 +164,52 @@ Particularidades:
 - Igual que en Android: sin `yt-dlp`, sin diálogos nativos de carpetas y con
   streaming integrado InnerTube.
 
+## Actualizaciones firmadas
+
+El actualizador (`tauri-plugin-updater`) solo instala paquetes firmados con la
+clave cuya parte pública está en `plugins.updater.pubkey` de `tauri.conf.json`.
+Configuración, una sola vez:
+
+```bash
+cargo tauri signer generate -w ~/.tauri/davusic-updater.key
+```
+
+- Pega el contenido de `~/.tauri/davusic-updater.key.pub` en `plugins.updater.pubkey`.
+- Crea en GitHub los secretos `TAURI_SIGNING_PRIVATE_KEY` (contenido de la clave
+  privada) y `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+- Guarda una copia de la clave privada: sin ella no se pueden firmar más
+  actualizaciones y los usuarios tendrían que reinstalar a mano.
+
+Con los secretos presentes, `build.yml` firma `davusic-linux-x86_64`, el AppImage,
+el `.deb` y los instaladores NSIS/MSI (`cargo tauri signer sign`) y la release
+publica `latest.json`, generado por `scripts/updater-manifest.py`. Sin ellos todo
+compila igual y la app ofrece la descarga desde la release.
+
+Para probar el flujo en local, una compilación de desarrollo acepta
+`DAVUSIC_UPDATE_ENDPOINT` (URL de un `latest.json`) y `DAVUSIC_UPDATE_PUBKEY`;
+`cargo test` incluye una prueba completa con claves de usar y tirar.
+
+## Pruebas de la interfaz
+
+```bash
+./scripts/test-frontend.sh
+```
+
+Sirve `frontend/` en local (con peticiones `Range`), abre Chrome, Chromium o
+Brave sin ventana (o el de `CHROME_BIN`) y recorre la demo con
+`tests/e2e/frontend.mjs`: cola, playlists, temporizador, ajustes, inmersivo y el
+flujo de actualización con un puente de Tauri simulado. Necesita Node 22+.
+
 ## CI y releases
 
-- `.github/workflows/ci.yml`: tests de Rust, sintaxis del frontend y build Linux.
+- `.github/workflows/ci.yml`: tests de Rust, sintaxis del frontend, pruebas de la interfaz y build Linux.
 - `.github/workflows/build.yml`: compila Linux, Windows, Android e iOS, sube
   artefactos y publica la release al empujar un tag `v*`.
 
 ```bash
-git tag v0.1.6
-git push origin v0.1.6
+git tag v0.1.7
+git push origin v0.1.7
 ```
 
-La release incluye `.deb`, `.AppImage`, `.exe` (NSIS), `.msi`, `davusic-android.apk` firmada y `davusic-ios-unsigned.ipa`. Los binarios de Windows, Android e iOS se generan en GitHub Actions;
+La release incluye `.deb`, `.AppImage`, el binario `davusic-linux-x86_64`, `.exe` (NSIS), `.msi`, `davusic-android.apk` firmada y `davusic-ios-unsigned.ipa`; con la firma del actualizador configurada, también los `.sig` y `latest.json`. Los binarios de Windows, Android e iOS se generan en GitHub Actions;
 no se compilan de forma cruzada desde Linux.

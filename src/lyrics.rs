@@ -139,17 +139,15 @@ fn search_best(
     let mut ranked: Vec<(i64, LrclibHit)> = hits
         .into_iter()
         .map(|hit| {
-            let mut score = 0i64;
             let hit_title = fold(&hit.track_name);
             let hit_artist = fold(&hit.artist_name);
-            if hit_title == title_fold {
+            let mut score = 0i64;
+            if hit_title == title_fold && !title_fold.is_empty() {
                 score += 40;
-            } else if hit_title.contains(&title_fold) || title_fold.contains(&hit_title) {
+            } else if overlaps(&hit_title, &title_fold) {
                 score += 22;
             }
-            if !artist_fold.is_empty()
-                && (hit_artist.contains(&artist_fold) || artist_fold.contains(&hit_artist))
-            {
+            if overlaps(&hit_artist, &artist_fold) {
                 score += 24;
             }
             if duration > 1.0 && hit.duration > 1.0 {
@@ -285,21 +283,26 @@ fn encode_query(value: &str) -> String {
     out
 }
 
+/// Minúsculas, sin acentos y solo letras o números de cualquier alfabeto.
+///
+/// La versión anterior descartaba todo lo que no fuera ASCII *antes* de pasar a
+/// minúsculas: «Él» quedaba en «l» y un título en japonés o cirílico quedaba
+/// vacío, de modo que cualquier resultado «contenía» el título y se mostraba la
+/// letra de otra canción.
 fn fold(value: &str) -> String {
-    value
+    paths::fold_text(value)
         .chars()
-        .map(|ch| match ch {
-            'á' | 'à' | 'ä' | 'â' => 'a',
-            'é' | 'è' | 'ë' | 'ê' => 'e',
-            'í' | 'ì' | 'ï' | 'î' => 'i',
-            'ó' | 'ò' | 'ö' | 'ô' => 'o',
-            'ú' | 'ù' | 'ü' | 'û' => 'u',
-            'ñ' => 'n',
-            other => other,
-        })
-        .filter(|ch| ch.is_ascii_alphanumeric() || ch.is_whitespace())
+        .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
         .collect::<String>()
-        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Uno contiene al otro, sin dar por buena una cadena vacía ni de un carácter.
+fn overlaps(a: &str, b: &str) -> bool {
+    let long_enough = |value: &str| value.chars().count() >= 2;
+    (long_enough(b) && a.contains(b)) || (long_enough(a) && b.contains(a))
 }
 
 impl LyricsResult {
@@ -317,6 +320,26 @@ impl LyricsResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folding_keeps_accented_capitals_and_other_scripts() {
+        assert_eq!(
+            fold("Él Mató a un Policía Motorizado"),
+            "el mato a un policia motorizado"
+        );
+        assert_eq!(fold("Ñandú — (Remix)"), "nandu remix");
+        assert_eq!(fold("夜に駆ける"), "夜に駆ける");
+        assert_eq!(fold("Кино"), "кино");
+    }
+
+    #[test]
+    fn empty_titles_never_match_everything() {
+        assert!(!overlaps("cualquier cosa", ""));
+        assert!(!overlaps("", "cualquier cosa"));
+        assert!(!overlaps("a", "la bamba"));
+        assert!(overlaps("夜に駆ける", "夜に駆ける (yoru ni kakeru)"));
+        assert!(overlaps("bajamar", "bajamar live"));
+    }
 
     #[test]
     fn parses_synced_lrc_with_repeated_stamps() {

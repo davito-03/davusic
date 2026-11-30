@@ -313,6 +313,10 @@ fn wait_for_callback(
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
+                // En Windows y macOS el socket aceptado hereda el modo no bloqueante
+                // del listener: `read` devolvía `WouldBlock` antes de que llegara la
+                // petición del navegador y el callback se descartaba como 404.
+                let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let mut buffer = [0u8; 8192];
                 let read = stream.read(&mut buffer).unwrap_or(0);
@@ -1535,7 +1539,7 @@ fn respond(stream: &mut TcpStream, status: u16, title: &str, message: &str) {
     let body = format!(
         "<!doctype html><html lang=\"es\"><head><meta charset=\"utf-8\">\
         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-        <title>{title}</title><style>\
+        <title>{}</title><style>\
         :root{{color-scheme:dark}}*{{box-sizing:border-box}}\
         body{{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;\
         background:#0b0a0e;color:#f4eee6;font:15px/1.6 system-ui,sans-serif}}\
@@ -1545,6 +1549,7 @@ fn respond(stream: &mut TcpStream, status: u16, title: &str, message: &str) {
         p{{margin:0;color:#cfc7bf}}small{{display:block;margin-top:20px;color:#8e867f}}\
         </style></head><body><main><h1>{}</h1><p>{}</p>\
         <small>Davusic · local-first</small></main></body></html>",
+        escape_html(title),
         escape_html(title),
         escape_html(message)
     );

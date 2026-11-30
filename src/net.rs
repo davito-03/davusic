@@ -29,7 +29,9 @@ fn bundled_root_certificates() -> Vec<reqwest::Certificate> {
 }
 
 #[cfg(any(test, target_os = "android"))]
-fn with_bundled_roots(builder: reqwest::blocking::ClientBuilder) -> reqwest::blocking::ClientBuilder {
+fn with_bundled_roots(
+    builder: reqwest::blocking::ClientBuilder,
+) -> reqwest::blocking::ClientBuilder {
     builder.tls_certs_only(bundled_root_certificates())
 }
 
@@ -104,7 +106,10 @@ mod tests {
             "https://lrclib.net/api/search?q=test",
             "https://open.spotify.com/",
         ] {
-            let response = client.get(url).send().unwrap_or_else(|e| panic!("{url}: {e}"));
+            let response = client
+                .get(url)
+                .send()
+                .unwrap_or_else(|e| panic!("{url}: {e}"));
             assert!(
                 response.status().is_success() || response.status().is_redirection(),
                 "{url}: HTTP {}",

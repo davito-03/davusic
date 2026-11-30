@@ -11,6 +11,10 @@ permissions:
 
 env:
   TAURI_CLI_VERSION: 2.12.4
+  # Firma del actualizador (ver BUILDING.md). Sin estos secretos todo compila igual,
+  # pero la release no trae `latest.json` y la app ofrece la descarga manual.
+  TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+  TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
 jobs:
   linux:
@@ -44,8 +48,25 @@ jobs:
       - name: Tests
         run: cargo test
 
+      # Binario sin empaquetar para quien instala con scripts/install.sh: el
+      # actualizador lo usa cuando Davusic no viene de un .deb ni de un AppImage.
+      - name: Binario suelto
+        run: |
+          cargo build --release
+          mkdir -p dist-updater
+          cp target/release/davusic dist-updater/davusic-linux-x86_64
+
       - name: Compilar paquetes
         run: cargo tauri build --bundles deb,appimage
+
+      - name: Firmar para el actualizador
+        if: env.TAURI_SIGNING_PRIVATE_KEY != ''
+        run: |
+          for file in dist-updater/davusic-linux-x86_64 \
+            target/release/bundle/deb/*.deb \
+            target/release/bundle/appimage/*.AppImage; do
+            cargo tauri signer sign "$file"
+          done
 
       - name: Guardar artefactos
         uses: actions/upload-artifact@v4
@@ -53,7 +74,10 @@ jobs:
           name: davusic-linux
           path: |
             target/release/bundle/deb/*.deb
+            target/release/bundle/deb/*.deb.sig
             target/release/bundle/appimage/*.AppImage
+            target/release/bundle/appimage/*.AppImage.sig
+            dist-updater/*
           if-no-files-found: error
 
   windows:
@@ -76,13 +100,23 @@ jobs:
       - name: Compilar instaladores
         run: cargo tauri build
 
+      - name: Firmar para el actualizador
+        if: env.TAURI_SIGNING_PRIVATE_KEY != ''
+        shell: bash
+        run: |
+          for file in target/release/bundle/nsis/*.exe target/release/bundle/msi/*.msi; do
+            cargo tauri signer sign "$file"
+          done
+
       - name: Guardar artefactos
         uses: actions/upload-artifact@v4
         with:
           name: davusic-windows
           path: |
             target/release/bundle/nsis/*.exe
+            target/release/bundle/nsis/*.exe.sig
             target/release/bundle/msi/*.msi
+            target/release/bundle/msi/*.msi.sig
           if-no-files-found: error
 
   android:
@@ -251,10 +285,24 @@ jobs:
     needs: [linux, windows, android, ios]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+
+      # latest.json: la app lo lee en releases/latest/download/latest.json para
+      # actualizarse con un botón. Solo existe si los paquetes vienen firmados.
+      - name: Manifiesto del actualizador
+        run: |
+          if find dist -name '*.sig' | grep -q .; then
+            git log -1 --format=%B > release-notes.txt
+            python3 scripts/updater-manifest.py --dist dist --repo "$GITHUB_REPOSITORY" \
+              --tag "$GITHUB_REF_NAME" --notes-file release-notes.txt --out dist/latest.json
+          else
+            echo "Paquetes sin firmar: la app ofrecerá la descarga desde GitHub."
+          fi
 
       - name: Crear release
         uses: softprops/action-gh-release@v2

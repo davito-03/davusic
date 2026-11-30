@@ -1,6 +1,6 @@
 [package]
 name = "davusic"
-version = "0.1.6"
+version = "0.1.7"
 description = "Davusic — reproductor de música nativo, local-first, al estilo de davito.dev"
 authors = ["Davo"]
 edition = "2021"
@@ -22,6 +22,9 @@ tauri-build = { version = "2", features = [] }
 [dev-dependencies]
 # Para probar en escritorio la configuración TLS que se usa en Android.
 webpki-root-certs = "1"
+# Pruebas del actualizador: runtime simulado de Tauri y firmas minisign de usar y tirar.
+tauri = { version = "2", features = ["test"] }
+minisign = "0.10"
 
 [dependencies]
 tauri = { version = "2", features = [] }
@@ -42,13 +45,18 @@ sha2 = "0.10"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 rfd = "0.17"
+# Actualizaciones desde GitHub Releases con firma verificada. Sin `zip`: se firman los
+# paquetes tal cual (binario, AppImage, .deb, instaladores de Windows).
+tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 mpris-server = { version = "0.10", features = ["tokio"] }
 async-std = { version = "1", features = ["attributes", "unstable"] }
 
 # Móvil: abrir enlaces externos (Exportify, login de Spotify) con el navegador del sistema.
-[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+# Windows: ShellExecute nativo en lugar de `cmd /C start`, que partía las URL en cada `&`
+# y permitía inyectar órdenes de la consola.
+[target.'cfg(any(target_os = "android", target_os = "ios", target_os = "windows"))'.dependencies]
 tauri-plugin-opener = "2"
 
 # Android: rustls-platform-verifier exige inicializarse por JNI y, si no, aborta en la

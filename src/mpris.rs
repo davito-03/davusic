@@ -25,7 +25,19 @@ enum MprisCmd {
         art_url: Option<String>,
     },
     Status(bool),
-    Position(f64),
+    /// Posición y estado leídos del motor en cada sondeo de la interfaz: sin esto
+    /// los widgets MPRIS (barra, playerctl…) muestran una posición congelada.
+    Sync {
+        playing: bool,
+        position: f64,
+    },
+    /// Salto de posición pedido por el usuario: además de guardarla se emite
+    /// `Seeked`, como exige la especificación.
+    Seeked(f64),
+    Modes {
+        repeat: String,
+        shuffle: bool,
+    },
     Volume(f64),
     Clear,
 }
@@ -77,6 +89,17 @@ impl MprisHandle {
                     {
                         let app = app.clone();
                         player.connect_stop(move |_| emit_action(&app, "stop"));
+                    }
+                    {
+                        // Seek(offset): salto relativo (playerctl position 10+, teclas multimedia…).
+                        let app = app.clone();
+                        player.connect_seek(move |_: &Player, offset: Time| {
+                            let seconds = offset.as_micros() as f64 / 1_000_000.0;
+                            let _ = app.emit(
+                                "mpris-action",
+                                serde_json::json!({ "action": "seek-relative", "offset": seconds }),
+                            );
+                        });
                     }
                     {
                         let app = app.clone();
@@ -158,8 +181,25 @@ impl MprisHandle {
         self.send(MprisCmd::Status(playing));
     }
 
-    pub fn set_position(&self, seconds: f64) {
-        self.send(MprisCmd::Position(seconds));
+    /// Refleja el estado real del motor (posición y reproducción/pausa).
+    pub fn sync(&self, playing: bool, seconds: f64) {
+        self.send(MprisCmd::Sync {
+            playing,
+            position: seconds,
+        });
+    }
+
+    /// Salto de posición: actualiza la posición y emite la señal `Seeked`.
+    pub fn seeked(&self, seconds: f64) {
+        self.send(MprisCmd::Seeked(seconds));
+    }
+
+    /// Repetición (`off`, `all`, `one`) y aleatorio, para que el escritorio los muestre.
+    pub fn set_modes(&self, repeat: &str, shuffle: bool) {
+        self.send(MprisCmd::Modes {
+            repeat: repeat.to_string(),
+            shuffle,
+        });
     }
 
     pub fn set_volume(&self, value: f64) {
@@ -199,6 +239,7 @@ async fn command_loop(rx: Receiver<MprisCmd>, player: Rc<Player>) {
                 if let Some(art_url) = art_url {
                     metadata = metadata.art_url(art_url);
                 }
+                player.set_position(Time::ZERO);
                 let _ = player.set_metadata(metadata.build()).await;
                 let _ = player.set_playback_status(PlaybackStatus::Playing).await;
             }
@@ -211,8 +252,29 @@ async fn command_loop(rx: Receiver<MprisCmd>, player: Rc<Player>) {
                     })
                     .await;
             }
-            MprisCmd::Position(seconds) => {
-                player.set_position(Time::from_millis((seconds.max(0.0) * 1000.0) as i64));
+            MprisCmd::Sync { playing, position } => {
+                player.set_position(time_from_secs(position));
+                let _ = player
+                    .set_playback_status(if playing {
+                        PlaybackStatus::Playing
+                    } else {
+                        PlaybackStatus::Paused
+                    })
+                    .await;
+            }
+            MprisCmd::Seeked(seconds) => {
+                let position = time_from_secs(seconds);
+                player.set_position(position);
+                let _ = player.seeked(position).await;
+            }
+            MprisCmd::Modes { repeat, shuffle } => {
+                let status = match repeat.as_str() {
+                    "one" => LoopStatus::Track,
+                    "all" => LoopStatus::Playlist,
+                    _ => LoopStatus::None,
+                };
+                let _ = player.set_loop_status(status).await;
+                let _ = player.set_shuffle(shuffle).await;
             }
             MprisCmd::Volume(value) => {
                 let _ = player.set_volume(value).await;
@@ -223,6 +285,15 @@ async fn command_loop(rx: Receiver<MprisCmd>, player: Rc<Player>) {
             }
         }
     }
+}
+
+fn time_from_secs(seconds: f64) -> Time {
+    let seconds = if seconds.is_finite() {
+        seconds.max(0.0)
+    } else {
+        0.0
+    };
+    Time::from_millis((seconds * 1000.0) as i64)
 }
 
 fn track_path(id: &str) -> TrackId {

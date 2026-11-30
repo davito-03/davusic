@@ -1,6 +1,7 @@
 // Davusic — native, local-first music player.
 
 mod audio;
+mod backup;
 mod dialogs;
 mod library;
 mod lyrics;
@@ -17,6 +18,7 @@ mod platform;
 mod playlist_import;
 mod spotify;
 mod theme;
+mod updates;
 mod youtube;
 
 use std::path::{Path, PathBuf};
@@ -98,10 +100,11 @@ fn read_config(paths: &Paths) -> Config {
         .unwrap_or_default()
 }
 
+/// Guarda la configuración con escritura atómica: un cierre a mitad de escritura
+/// dejaba `config.json` truncado y al volver a abrir se perdían carpetas y ajustes.
 fn write_config(paths: &Paths, config: &Config) {
-    if let Ok(raw) = serde_json::to_string_pretty(config) {
-        let _ = std::fs::create_dir_all(&paths.config_dir);
-        let _ = std::fs::write(&paths.config_file, raw);
+    if let Err(error) = paths::write_json_atomic(&paths.config_file, config) {
+        eprintln!("Davusic: no se pudo guardar la configuración: {error}");
     }
 }
 
@@ -293,15 +296,15 @@ async fn remove_music_folder(
 #[tauri::command]
 fn show_in_folder(path: String) -> Result<(), String> {
     let target = PathBuf::from(&path);
-    let folder = if target.is_dir() {
-        target
-    } else {
-        target
-            .parent()
-            .map(Path::to_path_buf)
-            .ok_or_else(|| "No se encontró la ubicación del archivo.".to_string())?
-    };
-    platform::reveal_in_folder(&folder)
+    if target.exists() {
+        // Cada plataforma abre la carpeta y, si puede, selecciona el archivo.
+        return platform::reveal_in_folder(&target);
+    }
+    let folder = target
+        .parent()
+        .filter(|parent| parent.is_dir())
+        .ok_or_else(|| "No se encontró la ubicación del archivo.".to_string())?;
+    platform::reveal_in_folder(folder)
 }
 
 // ---------- reproducción ----------
@@ -376,36 +379,44 @@ async fn play_track(
     }
 
     let duration = state.audio.play(request.clone())?;
-    let art_url = state
-        .paths
-        .cover_file_from_url(&request.cover)
+    announce_track(&state.mpris, &state.paths, &request, duration);
+    let playing = !request.start_paused;
+    state.mpris.sync(playing, request.start_position.max(0.0));
+    let snapshot = state.audio.snapshot();
+    state.mpris.set_volume(snapshot.volume.min(1.0));
+    Ok(serde_json::json!({
+        "duration": duration,
+        "playing": playing,
+        "uri": resolved_uri,
+        "cover": resolved_cover,
+        "video_id": resolved_video_id,
+    }))
+}
+
+/// Carátula para MPRIS: archivo local de la caché o URL remota.
+fn mpris_art_url(paths: &Paths, cover: &str) -> Option<String> {
+    paths
+        .cover_file_from_url(cover)
         .map(|path| format!("file://{}", path.display()))
         .or_else(|| {
-            if request.cover.starts_with("https://") || request.cover.starts_with("http://") {
-                Some(request.cover.clone())
+            if cover.starts_with("https://") || cover.starts_with("http://") {
+                Some(cover.to_string())
             } else {
                 None
             }
-        });
-    state.mpris.update_track(
+        })
+}
+
+/// Publica en MPRIS la pista que empieza a sonar.
+fn announce_track(mpris: &MprisHandle, paths: &Paths, request: &PlaybackRequest, duration: f64) {
+    mpris.update_track(
         &request.id,
         &request.title,
         &request.artist,
         &request.album,
         duration,
-        art_url,
+        mpris_art_url(paths, &request.cover),
     );
-    state.mpris.set_playing(true);
-    state.mpris.set_position(0.0);
-    let snapshot = state.audio.snapshot();
-    state.mpris.set_volume(snapshot.volume.min(1.0));
-    Ok(serde_json::json!({
-        "duration": duration,
-        "playing": true,
-        "uri": resolved_uri,
-        "cover": resolved_cover,
-        "video_id": resolved_video_id,
-    }))
 }
 
 /// Deja lista la siguiente canción de la cola (búsqueda y audio en caché)
@@ -593,7 +604,7 @@ fn stop_playback(state: tauri::State<'_, AppState>) -> Result<(), String> {
 #[tauri::command]
 fn seek_playback(state: tauri::State<'_, AppState>, position: f64) -> Result<(), String> {
     state.audio.seek(position)?;
-    state.mpris.set_position(position);
+    state.mpris.seeked(position);
     Ok(())
 }
 
@@ -610,7 +621,22 @@ fn set_playback_volume(
 
 #[tauri::command]
 fn get_player_state(state: tauri::State<'_, AppState>) -> PlayerSnapshot {
-    state.audio.snapshot()
+    let snapshot = state.audio.snapshot();
+    if !snapshot.track_id.is_empty() {
+        state.mpris.sync(snapshot.playing, snapshot.position);
+    }
+    snapshot
+}
+
+/// Repetición y aleatorio viven en la interfaz; se reflejan en MPRIS para que la
+/// barra del escritorio o `playerctl` muestren el estado real.
+#[tauri::command]
+fn set_playback_modes(state: tauri::State<'_, AppState>, repeat: String, shuffle: bool) {
+    let repeat = match repeat.as_str() {
+        "all" | "one" => repeat.as_str(),
+        _ => "off",
+    };
+    state.mpris.set_modes(repeat, shuffle);
 }
 
 // ---------- temas de wallpapers ----------
@@ -711,18 +737,29 @@ fn export_exportify_zip(playlists: Vec<ExportPlaylist>) -> Result<Option<String>
     Ok(Some(path.to_string_lossy().to_string()))
 }
 
+/// Nombre de archivo sugerido a partir del nombre de una playlist.
+fn suggested_file_name(name: &str, extension: &str) -> String {
+    let stem: String = name
+        .trim()
+        .chars()
+        .take(70)
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
+                '-'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let stem = stem.trim_matches(|ch: char| ch.is_whitespace() || ch == '.');
+    let stem = if stem.is_empty() { "playlist" } else { stem };
+    format!("{stem}.{extension}")
+}
+
 #[tauri::command]
 fn export_exportify_csv(playlist: ExportPlaylist) -> Result<Option<String>, String> {
-    let suggested = format!(
-        "{}.csv",
-        playlist
-            .name
-            .trim()
-            .chars()
-            .take(70)
-            .collect::<String>()
-            .replace(['/', '\\', ':'], "-")
-    );
+    let suggested = suggested_file_name(&playlist.name, "csv");
     let filters: &[dialogs::Filter] = &[("Archivo CSV", &["csv"])];
     let Some(mut path) =
         dialogs::save_file("Exportar playlist para Exportify", &suggested, filters)
@@ -734,6 +771,27 @@ fn export_exportify_csv(playlist: ExportPlaylist) -> Result<Option<String>, Stri
     }
     playlist_import::save_exportify_csv(&path, &playlist)?;
     Ok(Some(path.to_string_lossy().to_string()))
+}
+
+/// Exporta una playlist como M3U8 con rutas locales y enlaces de YouTube, para
+/// abrirla en VLC, mpv, foobar2000 u otro reproductor.
+#[tauri::command]
+fn export_playlist_m3u8(playlist: ExportPlaylist) -> Result<Option<serde_json::Value>, String> {
+    let suggested = suggested_file_name(&playlist.name, "m3u8");
+    let filters: &[dialogs::Filter] = &[("Lista M3U8", &["m3u8", "m3u"])];
+    let Some(mut path) = dialogs::save_file("Exportar playlist como M3U8", &suggested, filters)
+    else {
+        return Ok(None);
+    };
+    if path.extension().is_none() {
+        path.set_extension("m3u8");
+    }
+    let written = playlist_import::save_m3u8(&path, &playlist)?;
+    Ok(Some(serde_json::json!({
+        "path": path.to_string_lossy(),
+        "written": written,
+        "total": playlist.tracks.len(),
+    })))
 }
 
 #[tauri::command]
@@ -901,9 +959,14 @@ async fn import_playlist_url(
     state: tauri::State<'_, AppState>,
     url: String,
 ) -> Result<ImportBundle, String> {
+    let url = url.trim().to_string();
     let paths = state.paths.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let lower = url.to_lowercase();
+        let is_web = lower.starts_with("https://") || lower.starts_with("http://");
+        if !is_web && !lower.starts_with("spotify:") {
+            return Err("Pega un enlace completo que empiece por https://.".into());
+        }
         if lower.contains("spotify.com")
             || lower.contains("spotify.link")
             || lower.contains("spotify.app.link")
@@ -916,7 +979,7 @@ async fn import_playlist_url(
                 }
             }
             playlist_import::spotify_from_url(&resolved)
-        } else if lower.contains("youtube.com") || lower.contains("youtu.be") {
+        } else if is_web && (lower.contains("youtube.com") || lower.contains("youtu.be")) {
             playlist_import::youtube_from_url(&paths, &url)
         } else {
             Err("Pega un enlace de Spotify, YouTube o YouTube Music.".into())
@@ -1146,6 +1209,159 @@ fn write_json_atomic(path: &Path, value: &impl serde::Serialize) -> Result<(), S
     paths::write_json_atomic(path, value)
 }
 
+fn read_json_or(path: &Path, fallback: serde_json::Value) -> serde_json::Value {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or(fallback)
+}
+
+/// Límite para la copia en disco del estado de la interfaz.
+const MAX_USER_STATE_BYTES: usize = 24 * 1024 * 1024;
+
+/// Copia en disco de lo que la interfaz guarda en `localStorage`. Si el WebView
+/// pierde sus datos (reinstalación, otro perfil de WebView2, limpieza de caché),
+/// la interfaz recupera de aquí los Me gusta, el historial y las preferencias.
+#[tauri::command]
+fn load_user_state(state: tauri::State<'_, AppState>) -> serde_json::Value {
+    let value = read_json_or(&state.paths.user_state, serde_json::json!({}));
+    if value.is_object() {
+        value
+    } else {
+        serde_json::json!({})
+    }
+}
+
+#[tauri::command]
+fn save_user_state(
+    state: tauri::State<'_, AppState>,
+    snapshot: serde_json::Value,
+) -> Result<(), String> {
+    if !snapshot.is_object() {
+        return Err("El estado de la interfaz no tiene un formato válido.".into());
+    }
+    let size = serde_json::to_vec(&snapshot)
+        .map(|raw| raw.len())
+        .unwrap_or(0);
+    if size > MAX_USER_STATE_BYTES {
+        return Err("El estado de la interfaz es demasiado grande para guardarlo.".into());
+    }
+    write_json_atomic(&state.paths.user_state, &snapshot)
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// Guarda una copia de seguridad completa. La interfaz aporta lo que vive en el
+/// WebView (Me gusta, historial, preferencias, perfil) y el catálogo actual; el
+/// backend añade los ajustes y las fuentes propias.
+#[tauri::command]
+fn export_backup(
+    state: tauri::State<'_, AppState>,
+    frontend: serde_json::Value,
+    streams: Vec<serde_json::Value>,
+    playlists: Vec<serde_json::Value>,
+) -> Result<Option<serde_json::Value>, String> {
+    let created_at = unix_secs();
+    let config = state.config.lock().clone();
+    let fonts = read_json_or(&state.paths.catalog_fonts, serde_json::json!({}));
+    let (stream_count, playlist_count) = (streams.len(), playlists.len());
+    let document = backup::build(frontend, streams, playlists, fonts, &config, created_at);
+    let suggested = format!("davusic-copia-{}.json", backup::date_stamp(created_at));
+    let filters: &[dialogs::Filter] = &[("Copia de seguridad de Davusic", &["json"])];
+    let Some(mut path) =
+        dialogs::save_file("Guardar copia de seguridad de Davusic", &suggested, filters)
+    else {
+        return Ok(None);
+    };
+    if path.extension().is_none() {
+        path.set_extension("json");
+    }
+    let raw = serde_json::to_vec_pretty(&document)
+        .map_err(|error| format!("No se pudo preparar la copia: {error}"))?;
+    let tmp = path.with_extension("json.part");
+    std::fs::write(&tmp, raw)
+        .and_then(|()| std::fs::rename(&tmp, &path))
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("No se pudo guardar la copia de seguridad: {error}")
+        })?;
+    Ok(Some(serde_json::json!({
+        "path": path.to_string_lossy(),
+        "streams": stream_count,
+        "playlists": playlist_count,
+    })))
+}
+
+/// Restaura una copia de seguridad: escribe catálogo, fuentes y ajustes, aplica
+/// el audio, relanza el escaneo de las carpetas y devuelve a la interfaz su parte
+/// (Me gusta, historial, preferencias, perfil) para que la guarde y se recargue.
+#[tauri::command]
+async fn import_backup(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<serde_json::Value>, String> {
+    let filters: &[dialogs::Filter] = &[
+        ("Copia de seguridad de Davusic", &["json"]),
+        ("Todos los archivos", &["*"]),
+    ];
+    let Some(path) = dialogs::pick_file("Restaurar copia de seguridad de Davusic", filters) else {
+        return Ok(None);
+    };
+    let parsed = tauri::async_runtime::spawn_blocking(move || {
+        let size = std::fs::metadata(&path)
+            .map(|meta| meta.len())
+            .map_err(|error| format!("No se pudo abrir la copia: {error}"))?;
+        if size > backup::MAX_BYTES {
+            return Err("La copia de seguridad es demasiado grande.".to_string());
+        }
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|error| format!("No se pudo leer la copia: {error}"))?;
+        backup::parse(&raw)
+    })
+    .await
+    .map_err(|error| format!("La restauración se interrumpió: {error}"))??;
+
+    write_json_atomic(&state.paths.catalog_streams, &parsed.streams)?;
+    write_json_atomic(&state.paths.catalog_playlists, &parsed.playlists)?;
+    write_json_atomic(&state.paths.catalog_fonts, &parsed.fonts)?;
+
+    if let Some(restored) = parsed.config.clone() {
+        let mut config = backup::restored_config(restored);
+        let audio = sanitize_audio_settings(audio_settings_from_config(&config));
+        config.replay_gain = audio.replay_gain.clone();
+        config.crossfade_secs = audio.crossfade_secs;
+        config.eq_enabled = audio.eq_enabled;
+        config.eq_bands = audio.eq_bands;
+        config.audio_device = audio.audio_device.clone();
+        config.youtube_codec = audio.youtube_codec.clone();
+        write_config(&state.paths, &config);
+        *state.config.lock() = config.clone();
+        {
+            let engine = state.audio.clone();
+            let _ =
+                tauri::async_runtime::spawn_blocking(move || engine.apply_settings(audio)).await;
+        }
+        let previous = state.library.lock().tracks.len();
+        let paths = state.paths.clone();
+        let scan_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = scan_in_background(scan_app, paths, config, previous, false).await;
+        });
+    }
+
+    Ok(Some(serde_json::json!({
+        "frontend": parsed.frontend,
+        "created_at": parsed.created_at,
+        "streams": parsed.streams.len(),
+        "playlists": parsed.playlists.len(),
+    })))
+}
+
 #[tauri::command]
 async fn fetch_lyrics(
     state: tauri::State<'_, AppState>,
@@ -1171,6 +1387,7 @@ async fn fetch_lyrics(
 #[derive(Serialize)]
 struct PlatformInfo {
     os: &'static str,
+    version: &'static str,
     mobile: bool,
     streaming: bool,
     native_dialogs: bool,
@@ -1181,6 +1398,7 @@ struct PlatformInfo {
 fn get_platform_info() -> PlatformInfo {
     PlatformInfo {
         os: platform::os_name(),
+        version: env!("CARGO_PKG_VERSION"),
         mobile: platform::IS_MOBILE,
         streaming: true,
         native_dialogs: !platform::IS_MOBILE,
@@ -1839,7 +2057,12 @@ fn protocol_paths<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<Arc<Paths>> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    // Móvil: abrir enlaces con el navegador del sistema. Windows: ShellExecute sin
+    // pasar por `cmd.exe`, que cortaba las URL en cada `&`.
+    // Actualizaciones firmadas desde las releases de GitHub (solo escritorio).
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    #[cfg(any(target_os = "android", target_os = "ios", target_os = "windows"))]
     let builder = builder.plugin(
         tauri_plugin_opener::Builder::new()
             .open_js_links_on_click(false)
@@ -1880,6 +2103,20 @@ pub fn run() {
             let audio_settings = audio_settings_from_config(&config);
             let audio = AudioHandle::spawn(handle.clone(), setup_paths.clone(), audio_settings);
             let mpris = MprisHandle::spawn(handle.clone(), audio.clone());
+            {
+                // Gapless y crossfade cambian de pista sin pasar por `play_track`.
+                let mpris = mpris.clone();
+                let paths = setup_paths.clone();
+                audio.set_advance_hook(Arc::new(move |request, duration| {
+                    announce_track(&mpris, &paths, request, duration);
+                }));
+            }
+            {
+                // Al acabar la cola la interfaz deja de sondear: sin este aviso MPRIS
+                // seguía en «Playing» con la posición congelada.
+                let mpris = mpris.clone();
+                audio.set_stop_hook(Arc::new(move |position| mpris.sync(false, position)));
+            }
             let state = AppState {
                 paths: Arc::new(setup_paths.clone()),
                 config: Mutex::new(config.clone()),
@@ -1891,6 +2128,7 @@ pub fn run() {
                 data_epoch: AtomicU64::new(0),
             };
             app.manage(state);
+            app.manage(updates::UpdateState::default());
 
             if !config.folders.is_empty() {
                 let app_handle = handle.clone();
@@ -1937,6 +2175,7 @@ pub fn run() {
             seek_playback,
             set_playback_volume,
             get_player_state,
+            set_playback_modes,
             discover_wallpapers,
             choose_wallpaper_folder,
             import_playlist_file,
@@ -1967,6 +2206,11 @@ pub fn run() {
             save_user_fonts,
             load_playback_session,
             save_playback_session,
+            load_user_state,
+            save_user_state,
+            export_backup,
+            import_backup,
+            export_playlist_m3u8,
             spotify_status,
             spotify_save_client_id,
             spotify_logout,
@@ -1979,6 +2223,10 @@ pub fn run() {
             spotify_import_library,
             open_external,
             get_platform_info,
+            updates::check_for_updates,
+            updates::install_update,
+            updates::restart_after_update,
+            updates::open_update_download,
             factory_reset
         ])
         .run(tauri::generate_context!())
@@ -2050,6 +2298,7 @@ mod tests {
             catalog_playlists: config_dir.join("playlists.json"),
             catalog_fonts: config_dir.join("fonts.json"),
             session_file: config_dir.join("session.json"),
+            user_state: config_dir.join("user-state.json"),
         };
 
         let report = reset_storage(&paths);

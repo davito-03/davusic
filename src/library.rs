@@ -80,6 +80,11 @@ fn file_stamp(path: &Path) -> Option<(u64, u64)> {
 
 /// Una pista de la caché sigue valiendo si el archivo no ha cambiado y su
 /// carátula extraída sigue en disco.
+///
+/// La carátula se reconoce en sus dos formas (`cover://localhost/…` en Linux y
+/// macOS, `http://cover.localhost/…` en Windows y Android). Antes solo se
+/// aceptaba la primera y en Windows se releían todas las etiquetas y carátulas
+/// en cada arranque.
 fn still_valid(paths: &Paths, cached: &Track, path: &Path) -> bool {
     let Some((modified, size)) = file_stamp(path) else {
         return false;
@@ -87,10 +92,22 @@ fn still_valid(paths: &Paths, cached: &Track, path: &Path) -> bool {
     if size == 0 || cached.file_size != size || cached.added_at != modified {
         return false;
     }
-    match cached.cover.strip_prefix("cover://localhost/") {
-        Some(name) => paths.is_cover_file(name).is_some(),
-        None => cached.cover.is_empty(),
+    cached.cover.is_empty() || paths.cover_file_from_url(&cached.cover).is_some()
+}
+
+/// Reescribe la URL de la carátula con el origen de esta plataforma (una caché
+/// creada con otra versión puede traer la forma equivocada).
+fn with_platform_cover(paths: &Paths, mut track: Track) -> Track {
+    if let Some(name) = paths
+        .cover_file_from_url(&track.cover)
+        .and_then(|file| file.file_name().map(|n| n.to_string_lossy().to_string()))
+    {
+        let url = paths.cover_url(&name);
+        if url != track.cover {
+            track.cover = url;
+        }
     }
+    track
 }
 
 /// Escanea las carpetas configuradas. Si `force` es falso se reutilizan de la
@@ -194,7 +211,9 @@ pub fn scan_with_cached(
                     break;
                 };
                 let track = match cached {
-                    Some(track) if still_valid(paths, track, path) => Some(track.clone()),
+                    Some(track) if still_valid(paths, track, path) => {
+                        Some(with_platform_cover(paths, track.clone()))
+                    }
                     _ => {
                         any_recomputed.store(true, Ordering::Relaxed);
                         read_track(paths, path, &shared)
@@ -655,4 +674,77 @@ fn extract_replay_gain(
 
 fn fold(value: &str) -> String {
     paths::fold_text(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_paths(label: &str) -> (PathBuf, Paths) {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "davusic-library-{label}-{}-{stamp}",
+            std::process::id()
+        ));
+        let config_dir = root.join("config");
+        let cache_dir = root.join("cache");
+        let paths = Paths {
+            config_dir: config_dir.clone(),
+            cache_dir: cache_dir.clone(),
+            data_dir: root.join("data"),
+            webview_data_dir: root.join("webview"),
+            config_file: config_dir.join("config.json"),
+            library_cache: config_dir.join("library-cache.json"),
+            spotify_file: config_dir.join("spotify.json"),
+            covers: cache_dir.join("covers"),
+            themes: cache_dir.join("themes"),
+            tools: root.join("data").join("bin"),
+            demo_audio: cache_dir.join("demo-audio"),
+            streams: cache_dir.join("streams"),
+            lyrics: cache_dir.join("lyrics"),
+            catalog_streams: config_dir.join("streams.json"),
+            catalog_playlists: config_dir.join("playlists.json"),
+            catalog_fonts: config_dir.join("fonts.json"),
+            session_file: config_dir.join("session.json"),
+            user_state: config_dir.join("user-state.json"),
+        };
+        paths.ensure_layout();
+        (root, paths)
+    }
+
+    #[test]
+    fn cached_tracks_stay_valid_with_either_cover_url_form() {
+        let (root, paths) = temp_paths("cover-forms");
+        let audio = root.join("tema.mp3");
+        fs::write(&audio, b"no es audio real, solo un archivo con contenido").unwrap();
+        fs::write(paths.covers.join("cover-0123456789abcdef.jpg"), b"jpeg").unwrap();
+        let (modified, size) = file_stamp(&audio).unwrap();
+        let mut track = Track {
+            path: audio.to_string_lossy().to_string(),
+            added_at: modified,
+            file_size: size,
+            ..Default::default()
+        };
+        for cover in [
+            "cover://localhost/cover-0123456789abcdef.jpg",
+            "http://cover.localhost/cover-0123456789abcdef.jpg",
+            "",
+        ] {
+            track.cover = cover.to_string();
+            assert!(still_valid(&paths, &track, &audio), "{cover}");
+        }
+        track.cover = "cover://localhost/cover-ffffffffffffffff.jpg".into();
+        assert!(!still_valid(&paths, &track, &audio), "carátula borrada");
+        track.cover = "http://cover.localhost/cover-0123456789abcdef.jpg".into();
+        let normalized = with_platform_cover(&paths, track.clone());
+        assert_eq!(
+            normalized.cover,
+            paths.cover_url("cover-0123456789abcdef.jpg"),
+            "la URL se adapta a la plataforma"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 }

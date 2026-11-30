@@ -154,6 +154,9 @@ const DEFAULT_PREFS = {
   searchHistory: [],
   librarySort: 'title',
   resumeSession: true,
+  updateAuto: true,
+  updateCheckedAt: 0,
+  updateDismissed: '',
 };
 
 const TEXT_COLLATOR = new Intl.Collator('es', { sensitivity: 'base', numeric: true });
@@ -235,6 +238,10 @@ const state = {
       },
     },
     factoryResetting: false,
+    restoringBackup: false,
+    menuPlaylist: '',
+    editingPlaylistId: null,
+    lastPlaylistRemoval: null,
   },
   signals: emptySignals(),
   recs: null,
@@ -251,6 +258,7 @@ const state = {
   },
   import: newImportState(),
   spotify: newSpotifyState(),
+  updates: { info: null, checking: false, installing: false, stage: '', downloaded: 0, total: 0, error: '' },
   player: {
     trackId: null,
     queue: [],
@@ -420,11 +428,72 @@ function readStore(key, fallback) {
   }
 }
 
+// Mientras se restablece de fábrica o se restaura una copia no se guarda nada:
+// un guardado diferido pisaría los datos nuevos justo antes de recargar.
+function dataLocked() {
+  return Boolean(state.ui.factoryResetting || state.ui.restoringBackup);
+}
+
 function writeStore(key, value) {
-  if (state.ui.factoryResetting) return;
+  if (dataLocked()) return;
   try {
     localStorage.setItem(key, JSON.stringify(value));
   } catch (_) {}
+  if (MIRRORED_STORE_VALUES.has(key)) scheduleStateMirror();
+}
+
+/* Copia en disco de lo que solo vivía en localStorage. El WebView puede perder
+   sus datos (reinstalación, otro perfil de WebView2, limpieza de caché) y con
+   ellos los Me gusta y el historial; al arrancar se recupera lo que falte. */
+const MIRRORED_STORE_KEYS = ['prefs', 'likes', 'recents', 'signals', 'profile', 'wallpaper'];
+const MIRRORED_STORE_VALUES = new Set(MIRRORED_STORE_KEYS.map((name) => STORE[name]));
+let stateMirrorTimer = 0;
+
+function userStateSnapshot() {
+  const out = { version: 1, savedAt: Date.now() };
+  MIRRORED_STORE_KEYS.forEach((name) => {
+    try {
+      const raw = localStorage.getItem(STORE[name]);
+      if (raw != null) out[name] = JSON.parse(raw);
+    } catch (_) {}
+  });
+  return out;
+}
+
+function scheduleStateMirror() {
+  if (!IS_TAURI || dataLocked()) return;
+  window.clearTimeout(stateMirrorTimer);
+  stateMirrorTimer = window.setTimeout(() => { flushStateMirror(); }, 900);
+}
+
+async function flushStateMirror() {
+  window.clearTimeout(stateMirrorTimer);
+  stateMirrorTimer = 0;
+  if (!IS_TAURI || dataLocked()) return;
+  try {
+    await inv('save_user_state', { snapshot: userStateSnapshot() });
+  } catch (_) {}
+}
+
+async function restoreMirroredState() {
+  if (!IS_TAURI) return 0;
+  let disk = null;
+  try {
+    disk = await inv('load_user_state');
+  } catch (_) {
+    return 0;
+  }
+  if (!disk || typeof disk !== 'object') return 0;
+  let restored = 0;
+  MIRRORED_STORE_KEYS.forEach((name) => {
+    if (disk[name] == null) return;
+    try {
+      if (localStorage.getItem(STORE[name]) != null) return;
+      localStorage.setItem(STORE[name], JSON.stringify(disk[name]));
+      restored += 1;
+    } catch (_) {}
+  });
+  return restored;
 }
 
 function migrateLegacyStore() {
@@ -655,6 +724,7 @@ function sourceLabel(track, options = {}) {
 
 let streamsSaveTimer = 0;
 function persistStreams() {
+  if (dataLocked()) return;
   if (!IS_TAURI) {
     writeStore(STORE.streams, state.stream.tracks || []);
     return;
@@ -1196,12 +1266,12 @@ const browserAudio = (() => {
   audio.preload = 'auto';
   const browser = {
     audio,
-    async load(track) {
+    async load(track, options = {}) {
       audio.pause();
       audio.src = track.src;
-      audio.currentTime = 0;
+      audio.currentTime = Math.max(0, Number(options.position) || 0);
       audio.volume = state.player.muted ? 0 : state.player.volume;
-      await audio.play();
+      if (!options.paused) await audio.play();
       return { duration: Number.isFinite(audio.duration) ? audio.duration : track.duration };
     },
     async pause() { audio.pause(); },
@@ -1224,7 +1294,7 @@ const browserAudio = (() => {
   return browser;
 })();
 
-function playbackRequest(track) {
+function playbackRequest(track, options = {}) {
   return {
     id: track.id,
     title: track.title,
@@ -1240,12 +1310,16 @@ function playbackRequest(track) {
     replay_gain_peak: Number.isFinite(Number(track.replay_gain_peak)) ? Number(track.replay_gain_peak) : null,
     replay_gain_album_db: Number.isFinite(Number(track.replay_gain_album_db)) ? Number(track.replay_gain_album_db) : null,
     replay_gain_album_peak: Number.isFinite(Number(track.replay_gain_album_peak)) ? Number(track.replay_gain_album_peak) : null,
+    // Restaurar la sesión: el motor carga la pista ya en pausa y en su punto, sin
+    // que se oiga un instante del principio.
+    start_paused: Boolean(options.paused),
+    start_position: Math.max(0, Number(options.position) || 0),
   };
 }
 
 const nativeAudio = {
-  async load(track) {
-    return inv('play_track', { request: playbackRequest(track) });
+  async load(track, options = {}) {
+    return inv('play_track', { request: playbackRequest(track, options) });
   },
   async pause() { return inv('pause_playback'); },
   async resume() { return inv('resume_playback'); },
@@ -1265,13 +1339,13 @@ function fallbackEngine() {
   return usesBrowserAudio(currentTrack()) ? browserAudio : nativeAudio;
 }
 const deviceAudio = {
-  async load(track) {
+  async load(track, options = {}) {
     const nextEngine = usesBrowserAudio(track) ? browserAudio : nativeAudio;
     if (activeEngine && activeEngine !== nextEngine) {
       try { await activeEngine.stop(); } catch (_) {}
     }
     activeEngine = nextEngine;
-    return activeEngine.load(track);
+    return activeEngine.load(track, options);
   },
   pause() { return (activeEngine || fallbackEngine()).pause(); },
   resume() { return (activeEngine || fallbackEngine()).resume(); },
@@ -2389,6 +2463,8 @@ function renderPlaylist(id) {
         <span class="detail-actions__separator"></span>
         <button class="icon-btn" data-queue-context="${esc(key)}" aria-label="Añadir a la cola" title="Añadir a la cola">${icon('queue')}</button>
         ${isUser && tracks.length ? `<button class="icon-btn" data-exportify-playlist="${esc(playlist.id)}" aria-label="Exportar CSV compatible con Exportify" title="Exportar CSV para Exportify">${icon('download')}</button>` : ''}
+        ${isUser && tracks.length && hasNativeDialogs() ? `<button class="icon-btn" data-m3u-playlist="${esc(playlist.id)}" aria-label="Exportar como lista M3U8" title="Exportar M3U8 (VLC, mpv, foobar2000…)">${icon('file')}</button>` : ''}
+        ${isUser ? `<button class="icon-btn" data-edit-playlist="${esc(playlist.id)}" aria-label="Editar nombre y descripción" title="Editar playlist">${icon('edit')}</button>` : ''}
         ${fromSpotifyOrExportify ? `<button class="btn btn--soft" data-open-exportify-sync title="Actualizar con Exportify">${icon('globe')} Exportify</button>` : ''}
         ${isUser ? `<button class="icon-btn" data-delete-playlist="${esc(playlist.id)}" aria-label="Eliminar playlist" title="Eliminar playlist">${icon('trash')}</button>` : ''}
       </div>
@@ -2639,7 +2715,10 @@ async function startCurrent(options = {}) {
   updatePlayerUI();
   renderContext();
   try {
-    const result = await engine.load(track);
+    const result = await engine.load(track, {
+      paused: Boolean(options.paused),
+      position: options.restore ? restoreSeek : 0,
+    });
     if (state.player.trackId !== requested) return;
     if (result?.cancelled) return;
     if (result && Number(result.duration) > 0) state.player.duration = Number(result.duration);
@@ -2770,15 +2849,21 @@ async function togglePlay() {
       await engine.pause();
       setPlaying(false);
     } else {
-      if (p.duration > 0 && p.position >= p.duration - 0.2) {
-        await engine.seek(0);
-        p.position = 0;
+      // Al acabar la cola el motor ya no tiene la pista cargada: reanudar daba
+      // error («La pista ha terminado»). Se vuelve a empezar desde el principio.
+      if (p.duration > 0 && p.position >= p.duration - 0.25) {
+        await startCurrent();
+        return;
       }
       await engine.resume();
       setPlaying(true);
     }
   } catch (error) {
-    toast(`No se pudo cambiar la reproducción. ${esc(error?.message || '')}`, 'bell');
+    if (!p.playing && /terminado/i.test(String(error?.message || error || ''))) {
+      await startCurrent();
+      return;
+    }
+    toast(`No se pudo cambiar la reproducción. ${esc(error?.message || error || '')}`, 'bell');
   }
 }
 
@@ -2817,7 +2902,7 @@ function scheduleSessionSave() {
 
 async function persistSession(immediate = false) {
   window.clearTimeout(sessionSaveTimer);
-  if (state.ui.factoryResetting) return;
+  if (dataLocked()) return;
   const session = state.prefs.resumeSession === false
     ? { trackId: '', queue: [], savedAt: Date.now() }
     : sessionSnapshot();
@@ -2859,6 +2944,7 @@ async function restoreSession() {
   state.player.repeat = session.repeat === 'all' || session.repeat === 'one' ? session.repeat : 'off';
   if (typeof session.muted === 'boolean') state.player.muted = session.muted;
   const seek = Math.max(0, Number(session.position) || 0);
+  syncPlaybackModes();
   await startCurrent({ restore: true, paused: true, seek });
   const track = currentTrack();
   if (track) toast(`Sigues en <strong>${esc(track.title)}</strong>. Pulsa play para continuar.`, 'play', 3800);
@@ -3074,7 +3160,7 @@ function prefetchUpcoming() {
 
   if (!IS_TAURI) return;
   const cur = currentTrack();
-  if (p.playing && cur && !usesBrowserAudio(cur) && !usesBrowserAudio(next1)) {
+  if (p.playing && cur && !usesBrowserAudio(cur) && !usesBrowserAudio(next1) && sleepTimer.mode !== 'track') {
     const pairKey = `${cur.id}->${next1.id}`;
     if (queuedNextPair !== pairKey) {
       queuedNextPair = pairKey;
@@ -3114,6 +3200,13 @@ function handleTrackEnded() {
   if (now - state.player.endedAt < 1200) return;
   state.player.endedAt = now;
   recordTrackComplete(state.player.trackId);
+  if (sleepTimer.mode === 'track') {
+    state.player.playing = false;
+    state.player.position = state.player.duration;
+    finishSleepTimer();
+    renderContext();
+    return;
+  }
   if (state.player.repeat === 'one') {
     startCurrent();
     return;
@@ -3227,13 +3320,155 @@ function updateProgressOnly() {
   }
 }
 
+/* ---------- temporizador de apagado ---------- */
+
+const SLEEP_FADE_SECS = 8;
+const SLEEP_OPTIONS = [15, 30, 45, 60, 90];
+const sleepTimer = { mode: '', endsAt: 0, minutes: 0, interval: 0, fading: false };
+
+function sleepRemainingSecs() {
+  return sleepTimer.mode === 'time' ? Math.max(0, (sleepTimer.endsAt - Date.now()) / 1000) : 0;
+}
+
+function sleepLabel() {
+  if (sleepTimer.mode === 'track') return 'Se pausará al terminar la canción';
+  if (sleepTimer.mode === 'time') {
+    const remaining = sleepRemainingSecs();
+    if (remaining < 60) return `Se pausará en ${plural(Math.max(1, Math.ceil(remaining)), 'segundo', 'segundos')}`;
+    return `Se pausará en ${plural(Math.ceil(remaining / 60), 'minuto', 'minutos')}`;
+  }
+  return 'Temporizador de apagado';
+}
+
+function sleepMenuEl() {
+  return document.getElementById('sleepMenu');
+}
+
+function renderSleepMenu() {
+  const body = document.getElementById('sleepMenuBody');
+  if (!body) return;
+  const mode = sleepTimer.mode;
+  const status = mode ? `<div class="sleep-menu__status">${icon('moon')}<span>${esc(sleepLabel())}</span></div>` : '';
+  const options = SLEEP_OPTIONS.map((minutes) => `<button type="button" role="menuitemradio" aria-checked="${mode === 'time' && sleepTimer.minutes === minutes}" class="${mode === 'time' && sleepTimer.minutes === minutes ? 'is-active' : ''}" data-sleep-minutes="${minutes}">${icon('clock')} ${minutes} minutos</button>`).join('');
+  body.innerHTML = `${status}${options}
+    <button type="button" role="menuitemradio" aria-checked="${mode === 'track'}" class="${mode === 'track' ? 'is-active' : ''}" data-sleep-track>${icon('music')} Al terminar esta canción</button>
+    ${mode ? `<button type="button" class="sleep-menu__cancel" data-sleep-cancel>${icon('x')} Desactivar temporizador</button>` : ''}`;
+}
+
+function openSleepMenu(anchor) {
+  const menu = sleepMenuEl();
+  if (!menu) return;
+  const wasOpen = !menu.hidden;
+  closeMenus();
+  if (wasOpen) return;
+  renderSleepMenu();
+  menu.hidden = false;
+  const point = anchorPoint(anchor);
+  placeFloating(menu, point.x, point.y);
+  window.setTimeout(() => qs('button', menu)?.focus(), 20);
+}
+
+function closeSleepMenu() {
+  const menu = sleepMenuEl();
+  if (menu) menu.hidden = true;
+}
+
+function updateSleepUI() {
+  const active = Boolean(sleepTimer.mode);
+  const label = sleepLabel();
+  const btn = document.getElementById('sleepBtn');
+  if (btn) {
+    btn.classList.toggle('is-on', active);
+    btn.setAttribute('aria-label', active ? `Temporizador: ${label}` : 'Temporizador de apagado');
+    btn.title = active ? label : 'Temporizador de apagado';
+  }
+  const badge = document.getElementById('sleepBadge');
+  if (badge) {
+    const remaining = sleepRemainingSecs();
+    badge.hidden = !active;
+    badge.textContent = sleepTimer.mode === 'time'
+      ? (remaining < 60 ? `${Math.max(1, Math.ceil(remaining))}s` : String(Math.ceil(remaining / 60)))
+      : (sleepTimer.mode === 'track' ? '1' : '');
+  }
+  qsa('[data-sleep-open]').forEach((el) => {
+    el.classList.toggle('is-on', active);
+    el.title = active ? label : 'Temporizador de apagado';
+  });
+  if (sleepMenuEl() && !sleepMenuEl().hidden) renderSleepMenu();
+}
+
+function restoreSleepFade() {
+  if (!sleepTimer.fading) return;
+  sleepTimer.fading = false;
+  ensureEngineVolume();
+}
+
+function setSleepTimer(mode, minutes = 0) {
+  restoreSleepFade();
+  window.clearInterval(sleepTimer.interval);
+  sleepTimer.interval = 0;
+  const wasTrack = sleepTimer.mode === 'track';
+  sleepTimer.mode = mode === 'time' || mode === 'track' ? mode : '';
+  sleepTimer.minutes = sleepTimer.mode === 'time' ? clamp(Math.round(Number(minutes) || 0), 1, 600) : 0;
+  sleepTimer.endsAt = sleepTimer.mode === 'time' ? Date.now() + sleepTimer.minutes * 60000 : 0;
+  if (sleepTimer.mode === 'time') sleepTimer.interval = window.setInterval(sleepTick, 1000);
+  if (sleepTimer.mode === 'track') {
+    // La canción actual es la última: el motor no debe encadenar la siguiente.
+    clearBackendNextQueue();
+  } else if (wasTrack && state.player.playing) {
+    prefetchUpcoming();
+  }
+  closeSleepMenu();
+  updateSleepUI();
+  if (sleepTimer.mode === 'time') toast(`Temporizador: la música se pausará en <strong>${plural(sleepTimer.minutes, 'minuto', 'minutos')}</strong>.`, 'moon');
+  else if (sleepTimer.mode === 'track') toast('Temporizador: la música se pausará <strong>al terminar esta canción</strong>.', 'moon');
+  else toast('Temporizador desactivado.', 'moon');
+}
+
+function sleepTick() {
+  if (sleepTimer.mode !== 'time') return;
+  const remaining = sleepRemainingSecs();
+  if (remaining <= 0) {
+    finishSleepTimer();
+    return;
+  }
+  // Los últimos segundos bajan el volumen poco a poco en lugar de cortar en seco.
+  if (remaining <= SLEEP_FADE_SECS && state.player.playing) {
+    sleepTimer.fading = true;
+    const base = state.player.muted ? 0 : state.player.volume;
+    engine.volume(base * clamp(remaining / SLEEP_FADE_SECS, 0, 1)).catch(() => {});
+  }
+  updateSleepUI();
+}
+
+async function finishSleepTimer() {
+  window.clearInterval(sleepTimer.interval);
+  sleepTimer.interval = 0;
+  sleepTimer.mode = '';
+  sleepTimer.endsAt = 0;
+  sleepTimer.minutes = 0;
+  if (state.player.playing) {
+    try { await engine.pause(); } catch (_) {}
+  }
+  setPlaying(false);
+  restoreSleepFade();
+  updateSleepUI();
+  scheduleSessionSave();
+  toast('Temporizador: música en pausa. Que descanses.', 'moon', 5200);
+}
+
 /* ---------- me gusta, cola ---------- */
 
+// Mismo criterio que el backend: el nombre exacto o seguido de un separador
+// («Me gusta · Spotify»). «Me gustas tú» o «Me gusta el rock» son playlists normales.
+const LIKED_COLLECTION_NAMES = ['liked songs', 'liked music', 'liked', 'me gusta', 'tus me gusta', 'canciones que te gustan', 'musica que te gusta'];
 function isLikedCollectionName(name) {
-  const n = fold(name);
-  return n === 'liked songs' || n === 'me gusta' || n === 'liked' || n === 'liked music'
-    || n === 'canciones que te gustan' || n === 'musica que te gusta' || n === 'me gusta · spotify'
-    || n.startsWith('me gusta') || n.includes('liked songs') || n.includes('liked music');
+  const n = fold(name).replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+  return LIKED_COLLECTION_NAMES.some((base) => {
+    if (!n.startsWith(base)) return false;
+    const rest = n.slice(base.length).trimStart();
+    return !rest || /^[·\-–—(\[|:/]/.test(rest);
+  });
 }
 
 function addIdsToLikes(ids) {
@@ -3356,6 +3591,12 @@ function addContextToQueue(key) {
   toast(`${plural(context.ids.length, 'canción añadida', 'canciones añadidas')} a la cola.`, 'queue');
 }
 
+// Repetición y aleatorio se reflejan en MPRIS (barra del escritorio, playerctl).
+function syncPlaybackModes() {
+  if (!IS_TAURI) return;
+  inv('set_playback_modes', { repeat: state.player.repeat, shuffle: state.player.shuffle }).catch(() => {});
+}
+
 async function setShuffle(value) {
   const p = state.player;
   const next = value == null ? !p.shuffle : Boolean(value);
@@ -3385,6 +3626,7 @@ async function setShuffle(value) {
   clearBackendNextQueue();
   if (p.playing) prefetchUpcoming();
   scheduleSessionSave();
+  syncPlaybackModes();
   toast(next ? 'Aleatorio activado.' : 'Aleatorio desactivado.', 'shuffle');
 }
 
@@ -3396,6 +3638,7 @@ function cycleRepeat() {
   clearBackendNextQueue();
   if (state.player.playing) prefetchUpcoming();
   scheduleSessionSave();
+  syncPlaybackModes();
   toast(state.player.repeat === 'off' ? 'Repetición desactivada.' : state.player.repeat === 'all' ? 'Repetir toda la cola.' : 'Repetir esta canción.', 'repeat');
 }
 
@@ -3507,7 +3750,7 @@ function renderQueuePanel() {
     ? `<div class="list-more"><button class="btn btn--soft" data-list-more="queue-panel" data-list-total="${upcoming.length}" data-list-step="80">Mostrar más (${visibleUpcoming.length} de ${upcoming.length})</button></div>`
     : '';
   const next = upcoming.length ? `
-    <div class="now-panel__section-label"><span>A continuación</span><span>${plural(upcoming.length, 'canción', 'canciones')}</span></div>
+    <div class="now-panel__section-label"><span>A continuación</span><span>${plural(upcoming.length, 'canción', 'canciones')}<button class="link-btn queue-clear" data-queue-clear title="Quitar todo lo que viene después">Vaciar</button></span></div>
     ${visibleUpcoming.map((tid, i) => {
       const t = trackFromId(tid);
       if (!t) return '';
@@ -3517,13 +3760,56 @@ function renderQueuePanel() {
         <span class="queue-item__art"><img src="${esc(coverSrc(t, '', true))}" alt="" loading="lazy" decoding="async"></span>
         <span class="queue-item__copy"><strong>${esc(t.title)}</strong><span>${esc(t.artist)} · ${esc(t.album)}</span></span>
         <span class="queue-item__end">${fmtTime(t.duration)}</span>
+        <button class="icon-btn icon-btn--small queue-item__remove" data-queue-remove="${idx}" aria-label="Quitar ${esc(t.title)} de la cola" title="Quitar de la cola">${icon('x')}</button>
         <span class="queue-item__drag">${icon('list')}</span>
       </div>`;
     }).join('')}${queueMore}
-    <div class="queue-hint">Arrastra para reordenar. <kbd>Q</kbd> abre esta cola; <kbd>Espacio</kbd> pausa sin perder el hilo.</div>`
+    <div class="queue-hint">Arrastra para reordenar y pulsa <kbd>Supr</kbd> para quitar. <kbd>Q</kbd> abre esta cola; <kbd>Espacio</kbd> pausa sin perder el hilo.</div>`
     : `<div class="now-panel__section-label"><span>A continuación</span><span>Sin más</span></div>
       <div class="inline-empty">No hay nada más en la cola. Cuando termine, el silencio es tuyo.<br><br><button class="btn btn--soft" data-open="library">${icon('library')} Elegir más música</button></div>`;
   return `${now}${next}`;
+}
+
+function removeFromQueue(index) {
+  const p = state.player;
+  if (!Number.isInteger(index) || index < 0 || index >= p.queue.length) return;
+  // La que suena no se quita desde la cola: para eso está «Siguiente».
+  if (index === p.index && p.trackId) return;
+  const wasNext = index === p.index + 1;
+  const [removed] = p.queue.splice(index, 1);
+  if (index < p.index) p.index -= 1;
+  if (p.unshuffled && !p.queue.includes(removed)) {
+    const pos = p.unshuffled.indexOf(removed);
+    if (pos >= 0) p.unshuffled.splice(pos, 1);
+  }
+  if (wasNext) {
+    // El motor ya podía tenerla encadenada (gapless): se retira también allí.
+    clearBackendNextQueue();
+    if (p.playing) prefetchUpcoming();
+  }
+  renderContext();
+  updatePlayerUI();
+  scheduleSessionSave();
+  const track = trackFromId(removed);
+  toast(track ? `<strong>${esc(track.title)}</strong> fuera de la cola.` : 'Canción quitada de la cola.', 'queue');
+  window.setTimeout(() => {
+    const items = qsa('[data-queue-index]', els.contextBody);
+    const focusTarget = items.find((item) => Number(item.dataset.queueIndex) >= index) || items[items.length - 1];
+    focusTarget?.focus?.();
+  }, 0);
+}
+
+function clearUpcomingQueue() {
+  const p = state.player;
+  const upcoming = p.queue.length - p.index - 1;
+  if (upcoming <= 0) return;
+  p.queue = p.index >= 0 ? p.queue.slice(0, p.index + 1) : [];
+  if (p.unshuffled) p.unshuffled = p.queue.slice();
+  clearBackendNextQueue();
+  renderContext();
+  updatePlayerUI();
+  scheduleSessionSave();
+  toast(`Cola vaciada: ${plural(upcoming, 'canción quitada', 'canciones quitadas')}.`, 'queue');
 }
 
 function refreshQueueStateLabel() {
@@ -3886,7 +4172,9 @@ function runSearch(value, options = {}) {
 function closeMenus() {
   if (els.trackMenu) els.trackMenu.hidden = true;
   if (els.addMenu) els.addMenu.hidden = true;
+  closeSleepMenu();
   state.ui.menuTrack = null;
+  state.ui.menuPlaylist = '';
   state.ui.addMenuTrack = null;
 }
 
@@ -3932,6 +4220,12 @@ function openTrackMenu(trackId, anchor) {
   if (!track) return;
   closeMenus();
   state.ui.menuTrack = trackId;
+  // Abierto desde una de tus playlists: se ofrece quitar la canción de ella.
+  const contextKey = anchor instanceof Element ? (anchor.closest('[data-context-key]')?.dataset.contextKey || '') : '';
+  const playlistId = contextKey.startsWith('playlist:') ? contextKey.slice('playlist:'.length) : '';
+  state.ui.menuPlaylist = playlistId && state.userPlaylists.some((p) => p.id === playlistId && (p.track_ids || []).includes(trackId))
+    ? playlistId
+    : '';
   const album = albumForTrack(track);
   const artist = artistForTrack(track);
   if (els.trackMenuHeader) {
@@ -3944,6 +4238,7 @@ function openTrackMenu(trackId, anchor) {
     if (action === 'album') disabled = !album;
     if (action === 'artist') disabled = !artist;
     if (action === 'folder') disabled = track.source !== 'local' || !track.path;
+    if (action === 'remove-playlist') btn.hidden = !state.ui.menuPlaylist;
     btn.disabled = disabled;
   });
   els.trackMenu.hidden = false;
@@ -3977,7 +4272,7 @@ function openAddMenu(trackId, anchor) {
 }
 
 function closeFloatingMenusOnOutside(event) {
-  if (els.trackMenu && !els.trackMenu.hidden && !els.trackMenu.contains(event.target) && !event.target.closest('[data-more-track]')) {
+  if (els.trackMenu && !els.trackMenu.hidden && !els.trackMenu.contains(event.target) && !event.target.closest('[data-more-track], #immersiveMenu')) {
     els.trackMenu.hidden = true;
     state.ui.menuTrack = null;
   }
@@ -3989,25 +4284,79 @@ function closeFloatingMenusOnOutside(event) {
 
 /* ---------- playlists ---------- */
 
-function openPlaylistModal(trackId = null) {
-  state.ui.pendingPlaylistTrack = trackId || null;
+function setPlaylistModalMode(editing) {
+  const setText = (id, text) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = text;
+  };
+  setText('playlistModalEyebrow', editing ? 'TU COLECCIÓN' : 'NUEVA COLECCIÓN');
+  setText('playlistModalTitle', editing ? 'Editar playlist' : 'Crear playlist');
+  setText('playlistModalLead', editing ? 'Cambia el nombre o la descripción. Las canciones no se tocan.' : 'Dale un nombre. El resto lo pones tú.');
+  setText('playlistModalSubmit', editing ? 'Guardar cambios' : 'Crear playlist');
+  els.playlistModal?.setAttribute('aria-label', editing ? 'Editar playlist' : 'Crear playlist');
+}
+
+function openPlaylistModal(trackId = null, options = {}) {
+  const editing = options.editId ? state.userPlaylists.find((p) => p.id === options.editId) : null;
+  // El modal queda por debajo del reproductor inmersivo: se cierra antes.
+  forceCloseImmersive();
+  state.ui.pendingPlaylistTrack = editing ? null : (trackId || null);
+  state.ui.editingPlaylistId = editing ? editing.id : null;
   if (els.playlistForm) els.playlistForm.reset();
-  if (els.playlistName) els.playlistName.value = '';
-  if (els.playlistDescription) els.playlistDescription.value = '';
+  if (els.playlistName) els.playlistName.value = editing ? String(editing.name || '') : '';
+  if (els.playlistDescription) els.playlistDescription.value = editing ? String(editing.description || '') : '';
+  setPlaylistModalMode(Boolean(editing));
   if (els.playlistModal) {
     els.playlistModal.hidden = false;
-    window.setTimeout(() => els.playlistName?.focus(), 30);
+    window.setTimeout(() => {
+      els.playlistName?.focus();
+      if (editing) els.playlistName?.select();
+    }, 30);
   }
 }
 
 function closePlaylistModal() {
   if (els.playlistModal) els.playlistModal.hidden = true;
   state.ui.pendingPlaylistTrack = null;
+  state.ui.editingPlaylistId = null;
+}
+
+function refreshPlaylistViews(playlistId) {
+  persistPlaylists();
+  rebuildLibrary();
+  renderSidebar();
+  if (state.view.name === 'playlist' && state.view.params.id === playlistId) renderView();
+}
+
+function removeTrackFromPlaylist(playlistId, trackId) {
+  const playlist = state.userPlaylists.find((p) => p.id === playlistId);
+  if (!playlist || !Array.isArray(playlist.track_ids)) return;
+  const index = playlist.track_ids.indexOf(trackId);
+  if (index < 0) return;
+  playlist.track_ids.splice(index, 1);
+  state.ui.lastPlaylistRemoval = { playlistId, trackId, index };
+  refreshPlaylistViews(playlistId);
+  const track = trackFromId(trackId);
+  toast(`<strong>${esc(track?.title || 'Canción')}</strong> quitada de <strong>${esc(playlist.name)}</strong>. <button class="toast__action" data-undo-playlist-remove>Deshacer</button>`, 'trash', 6500);
+}
+
+function undoPlaylistRemoval() {
+  const last = state.ui.lastPlaylistRemoval;
+  state.ui.lastPlaylistRemoval = null;
+  if (!last) return;
+  const playlist = state.userPlaylists.find((p) => p.id === last.playlistId);
+  if (!playlist) return;
+  if (!Array.isArray(playlist.track_ids)) playlist.track_ids = [];
+  if (playlist.track_ids.includes(last.trackId)) return;
+  playlist.track_ids.splice(Math.min(last.index, playlist.track_ids.length), 0, last.trackId);
+  refreshPlaylistViews(last.playlistId);
+  toast('Canción devuelta a su sitio.', 'check');
 }
 
 let playlistsSaveTimer = 0;
 function persistPlaylists() {
   state.recs = null;
+  if (dataLocked()) return;
   if (!IS_TAURI) {
     writeStore(STORE.playlists, state.userPlaylists);
     return;
@@ -4024,7 +4373,7 @@ function persistPlaylists() {
 
 let catalogSaveTimer = 0;
 function persistCatalog() {
-  if (!IS_TAURI) return;
+  if (!IS_TAURI || dataLocked()) return;
   window.clearTimeout(catalogSaveTimer);
   catalogSaveTimer = window.setTimeout(() => {
     inv('save_user_catalog', {
@@ -4045,6 +4394,16 @@ function submitPlaylistForm(event) {
     return;
   }
   const description = String(els.playlistDescription?.value || '').trim();
+  const editingId = state.ui.editingPlaylistId;
+  const editing = editingId ? state.userPlaylists.find((p) => p.id === editingId) : null;
+  if (editing) {
+    editing.name = name.slice(0, 80);
+    editing.description = description.slice(0, 200);
+    closePlaylistModal();
+    refreshPlaylistViews(editing.id);
+    toast(`Playlist <strong>${esc(editing.name)}</strong> actualizada.`, 'check');
+    return;
+  }
   const pending = state.ui.pendingPlaylistTrack;
   const track = pending ? trackFromId(pending) : null;
   const id = uid('playlist');
@@ -4628,6 +4987,10 @@ function renderSettings() {
     <div class="privacy-line">${icon('shield')}<span>Sin anuncios · Sin telemetría · Cuenta de Spotify opcional</span></div>
   </div>
 
+  ${renderBackupSettings()}
+
+  ${renderUpdateSettings()}
+
   <div class="settings-group">
     <div class="settings-group__title">${icon('globe')} Exportify</div>
     <div class="settings-row">
@@ -4666,7 +5029,7 @@ function renderSettings() {
       <div class="settings-about__brand">
         <img src="assets/logo.png" alt="">
         <strong>Davusic</strong>
-        <span>v0.1.5</span>
+        <span>${state.runtime?.version ? `v${esc(state.runtime.version)}` : 'Vista previa'}</span>
       </div>
       <p>Reproductor local-first pensado para tu escritorio, sin nube propia y sin ruido.</p>
       <div class="privacy-line">${icon('check')}<span>Hecho con Rust, Tauri y cariño por la música</span></div>
@@ -4704,6 +5067,7 @@ function renderShortcuts() {
       ['M', 'Silenciar'],
       ['S', 'Aleatorio'],
       ['R', 'Cambiar repetición'],
+      ['Supr', 'Quitar de la cola la canción enfocada'],
     ]],
     ['Navegación', [
       ['Ctrl + K', 'Buscar canciones (biblioteca y YouTube)'],
@@ -4761,6 +5125,9 @@ function paletteCommands() {
     { group: 'Reproducción', label: 'Canción anterior', sub: 'Volver al inicio o a la pista previa', hint: 'Mayús ←', icon: 'prev', run: () => previousTrack() },
     { group: 'Reproducción', label: state.player.shuffle ? 'Desactivar aleatorio' : 'Activar aleatorio', sub: 'Mezclar la cola actual', hint: 'S', icon: 'shuffle', run: () => setShuffle() },
     { group: 'Reproducción', label: 'Cambiar repetición', sub: state.player.repeat === 'off' ? 'Repetir todo' : state.player.repeat === 'all' ? 'Repetir una canción' : 'Desactivar repetición', hint: 'R', icon: 'repeat', run: () => cycleRepeat() },
+    { group: 'Reproducción', label: sleepTimer.mode ? 'Desactivar temporizador' : 'Temporizador de apagado', sub: sleepTimer.mode ? sleepLabel() : 'Pausar la música dentro de 30 minutos', hint: '', icon: 'moon', run: () => (sleepTimer.mode ? setSleepTimer('') : setSleepTimer('time', 30)) },
+    { group: 'Reproducción', label: 'Pausar al terminar la canción', sub: 'Temporizador de apagado', hint: '', icon: 'moon', run: () => setSleepTimer('track') },
+    { group: 'Paneles', label: 'Vaciar la cola', sub: 'Quitar todo lo que viene después', hint: '', icon: 'queue', run: () => clearUpcomingQueue() },
     { group: 'Paneles', label: 'Abrir la cola', sub: 'Ver lo que viene después', hint: 'Q', icon: 'queue', run: () => toggleContextPanel('queue') },
     { group: 'Paneles', label: 'Ver la letra', sub: 'Letra sincronizada de la canción actual', hint: 'L', icon: 'mic', run: () => toggleContextPanel('lyrics') },
     { group: 'Paneles', label: 'Reproductor inmersivo', sub: 'Pantalla completa y carátula grande', hint: 'I', icon: 'expand', run: () => openImmersive() },
@@ -4772,6 +5139,8 @@ function paletteCommands() {
     { group: 'Navegación', label: 'Recientes', sub: 'Historial guardado solo en tu equipo', hint: 'Ctrl 6', icon: 'clock', run: () => navigate('recent') },
     { group: 'Acciones', label: 'Importar', sub: 'Carpeta, Exportify, Spotify o YouTube Music', hint: 'Ctrl I', icon: 'download', run: () => openImportModal('library') },
     { group: 'Acciones', label: 'Exportar playlists', sub: 'ZIP compatible con Exportify', hint: '', icon: 'globe', run: () => exportExportifyLibrary() },
+    { group: 'Acciones', label: 'Copia de seguridad', sub: 'Guardar playlists, Me gusta, historial y ajustes', hint: '', icon: 'download', run: () => exportBackup() },
+    { group: 'Acciones', label: state.updates.info?.available ? `Actualizar a v${state.updates.info.version}` : 'Buscar actualizaciones', sub: state.updates.info?.available ? 'Nueva versión disponible en GitHub' : 'Comprobar si hay una versión nueva', hint: '', icon: 'refresh', run: () => (state.updates.info?.available ? startUpdate() : checkForUpdates({ silent: false })) },
     { group: 'Acciones', label: 'Paleta de comandos', sub: 'Atajos, vistas y acciones', hint: 'Ctrl P', icon: 'sparkle', run: () => openPalette() },
     { group: 'Acciones', label: 'Reescanear biblioteca', sub: 'Leer de nuevo etiquetas y carátulas', hint: 'Ctrl R', icon: 'refresh', run: () => rescanLibrary() },
     { group: 'Acciones', label: 'Crear playlist', sub: 'Una colección nueva, vacía', hint: 'Nueva', icon: 'plus', run: () => openPlaylistModal() },
@@ -5139,6 +5508,15 @@ async function handleSettingsClick(event) {
   const target = event.target;
   if (!(target instanceof Element)) return;
 
+  if (target.closest('[data-backup-export]')) {
+    await exportBackup();
+    return;
+  }
+  if (target.closest('[data-backup-import]')) {
+    await importBackup();
+    return;
+  }
+
   if (target.closest('[data-profile-avatar]')) {
     const dataUrl = await pickImageDataUrl();
     if (dataUrl) {
@@ -5429,13 +5807,271 @@ async function performFactoryReset() {
   }
 }
 
+/* ---------- actualizaciones ---------- */
+
+// Como mucho una consulta a GitHub al día al abrir Davusic (se puede desactivar).
+const UPDATE_CHECK_INTERVAL = 20 * 60 * 60 * 1000;
+
+function updateActionLabel(info) {
+  if (info?.mode === 'install') return 'Actualizar ahora';
+  if (info?.download_url) return info.install_kind === 'android' ? 'Descargar APK' : 'Descargar';
+  return 'Ver la nueva versión';
+}
+
+function refreshUpdateViews() {
+  const group = document.getElementById('updateSettings');
+  if (group) group.outerHTML = renderUpdateSettings();
+  const available = Boolean(state.updates.info?.available);
+  els.settingsBtn?.classList.toggle('has-update', available);
+  if (els.settingsBtn) els.settingsBtn.title = available ? `Ajustes · nueva versión v${state.updates.info.version}` : 'Ajustes';
+}
+
+function announceUpdate(info, { silent = false } = {}) {
+  if (silent && state.prefs.updateDismissed === info.version) return;
+  toast(`Davusic <strong>v${esc(info.version)}</strong> está disponible. <button class="toast__action" data-update-start>${esc(updateActionLabel(info))}</button><button class="toast__action toast__action--ghost" data-update-later>Más tarde</button>`, 'refresh', 15000);
+}
+
+async function checkForUpdates({ silent = false } = {}) {
+  if (!IS_TAURI) {
+    if (!silent) toast('Las actualizaciones llegan a la app instalada (Linux, Windows, Android o iOS).', 'refresh');
+    return null;
+  }
+  const u = state.updates;
+  if (u.checking || u.installing) return u.info;
+  u.checking = true;
+  u.error = '';
+  refreshUpdateViews();
+  try {
+    const info = await inv('check_for_updates');
+    u.info = info && typeof info === 'object' ? info : null;
+    state.prefs.updateCheckedAt = Date.now();
+    savePrefs();
+    if (u.info?.available) announceUpdate(u.info, { silent });
+    else if (!silent) toast(`Tienes la última versión de Davusic${state.runtime?.version ? ` (v${esc(state.runtime.version)})` : ''}.`, 'check');
+  } catch (error) {
+    u.error = String(error?.message || error || 'No se pudo comprobar.');
+    if (!silent) toast(`No se pudo buscar actualizaciones. ${esc(u.error)}`, 'bell', 5600);
+  } finally {
+    u.checking = false;
+    refreshUpdateViews();
+  }
+  return u.info;
+}
+
+function scheduleUpdateCheck() {
+  if (!IS_TAURI || state.prefs.updateAuto === false) return;
+  if (Date.now() - (Number(state.prefs.updateCheckedAt) || 0) < UPDATE_CHECK_INTERVAL) return;
+  window.setTimeout(() => { checkForUpdates({ silent: true }); }, 7000);
+}
+
+async function startUpdate() {
+  const u = state.updates;
+  const info = u.info;
+  if (!info?.available || u.installing) return;
+  if (info.mode !== 'install') {
+    try {
+      await inv('open_update_download', { url: info.download_url || info.page_url });
+      toast(info.download_url
+        ? 'Descargando la nueva versión en tu navegador. Ábrela al terminar para instalarla.'
+        : 'Abriendo la página de la nueva versión en GitHub…', 'download', 6500);
+    } catch (error) {
+      toast(`No se pudo abrir la descarga. ${esc(error?.message || error || '')}`, 'bell', 5600);
+    }
+    return;
+  }
+  u.installing = true;
+  u.stage = 'download';
+  u.downloaded = 0;
+  u.total = 0;
+  u.error = '';
+  refreshUpdateViews();
+  // El instalador puede cerrar Davusic: la sesión y los datos se guardan antes.
+  try { await persistSession(true); } catch (_) {}
+  try { await flushStateMirror(); } catch (_) {}
+  if (info.install_kind === 'deb' || info.install_kind === 'rpm') {
+    toast('El sistema puede pedirte la contraseña para instalar el paquete.', 'shield', 6500);
+  }
+  try {
+    await inv('install_update');
+    u.stage = 'restart';
+    refreshUpdateViews();
+    toast(`Davusic <strong>v${esc(info.version)}</strong> instalado. Reiniciando…`, 'check', 4000);
+    window.setTimeout(() => { inv('restart_after_update').catch(() => {}); }, 900);
+  } catch (error) {
+    u.installing = false;
+    u.stage = '';
+    u.error = String(error?.message || error || 'No se pudo instalar.');
+    // La actualización preparada ya se usó: para reintentar hay que volver a buscar.
+    u.info = null;
+    refreshUpdateViews();
+    toast(`No se pudo actualizar. ${esc(u.error)}`, 'bell', 7000);
+  }
+}
+
+function handleUpdateProgress(payload) {
+  const u = state.updates;
+  if (!payload || !u.installing) return;
+  if (payload.stage === 'download') {
+    u.stage = 'download';
+    u.downloaded = Number(payload.downloaded) || 0;
+    u.total = Number(payload.total) || 0;
+  } else if (payload.stage === 'install' || payload.stage === 'done') {
+    u.stage = 'install';
+  }
+  refreshUpdateViews();
+}
+
+function formatBytes(bytes) {
+  const mb = (Number(bytes) || 0) / (1024 * 1024);
+  return `${mb >= 10 ? mb.toFixed(0) : mb.toFixed(1)} MB`;
+}
+
+function renderUpdateSettings() {
+  const u = state.updates;
+  const info = u.info;
+  const current = state.runtime?.version ? `v${esc(state.runtime.version)}` : 'Vista previa';
+  const pct = u.total > 0 ? clamp(Math.round((u.downloaded / u.total) * 100), 0, 100) : 0;
+  let status;
+  if (!IS_TAURI) status = 'Las actualizaciones llegan a la app instalada.';
+  else if (u.installing && u.stage === 'restart') status = 'Actualización instalada. Reiniciando…';
+  else if (u.installing && u.stage === 'install') status = 'Instalando la nueva versión…';
+  else if (u.installing) status = u.total ? `Descargando v${esc(info?.version || '')}: ${pct}% (${formatBytes(u.downloaded)} de ${formatBytes(u.total)})` : `Descargando v${esc(info?.version || '')}…`;
+  else if (u.checking) status = 'Buscando actualizaciones en GitHub…';
+  else if (info?.available) status = `Nueva versión disponible: <strong>v${esc(info.version)}</strong>`;
+  else if (u.error) status = `No se pudo comprobar: ${esc(u.error)}`;
+  else if (info) status = 'Tienes la última versión.';
+  else status = state.prefs.updateCheckedAt ? `Última comprobación: ${esc(new Date(state.prefs.updateCheckedAt).toLocaleString('es-ES', { dateStyle: 'medium', timeStyle: 'short' }))}.` : 'Comprueba si hay una versión nueva publicada en GitHub.';
+  let hint = '';
+  if (info?.available && !u.installing) {
+    if (info.mode === 'install') hint = 'Se descarga, se comprueba su firma y Davusic se reinicia con la nueva versión.';
+    else if (info.install_kind === 'binary') hint = 'Esta copia se compiló a mano: descarga la nueva versión desde GitHub o actualiza con <code>git pull</code> y <code>./scripts/install.sh</code>.';
+    else if (info.download_url) hint = 'La descarga se abre en tu navegador; ábrela al terminar para instalarla.';
+    else hint = 'Se abrirá la página de la versión en GitHub.';
+  }
+  const notes = info?.available && info.notes ? `<details class="update-notes"><summary>Novedades de v${esc(info.version)}</summary><div class="update-notes__body">${esc(info.notes)}</div></details>` : '';
+  const progress = u.installing ? `<div class="update-progress${u.total ? '' : ' is-indeterminate'}" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><span style="width:${u.stage === 'download' ? pct : 100}%"></span></div>` : '';
+  const busy = !IS_TAURI || u.checking || u.installing;
+  const primary = info?.available && !u.installing
+    ? `<button class="btn btn--primary" data-update-start>${icon(info.mode === 'install' ? 'download' : 'arrow-right')} ${esc(updateActionLabel(info))}</button>`
+    : '';
+  return `<div class="settings-group" id="updateSettings">
+    <div class="settings-group__title">${icon('refresh')} Actualizaciones</div>
+    <div class="update-card${info?.available ? ' is-available' : ''}">
+      <div class="update-card__head">
+        <span class="update-card__version">${current}</span>
+        <span class="update-card__status" role="status">${status}</span>
+      </div>
+      ${progress}
+      ${hint ? `<p class="update-card__hint">${hint}</p>` : ''}
+      ${notes}
+      <div class="settings-actions">
+        ${primary}
+        <button class="btn btn--ghost" data-update-check ${busy ? 'disabled' : ''}>${icon('refresh')} Buscar actualizaciones</button>
+      </div>
+    </div>
+    <div class="settings-row">
+      <div class="settings-row__copy"><strong>Buscar al abrir Davusic</strong><span>Una consulta a GitHub al día como mucho. No se envía nada de tu biblioteca.</span></div>
+      <div class="settings-row__control"><button class="switch ${state.prefs.updateAuto === false ? '' : 'is-on'}" data-update-auto-toggle role="switch" aria-checked="${state.prefs.updateAuto === false ? 'false' : 'true'}" aria-label="Buscar actualizaciones al abrir" ${IS_TAURI ? '' : 'disabled'}></button></div>
+    </div>
+  </div>`;
+}
+
+/* ---------- copia de seguridad ---------- */
+
+const BACKUP_FRONTEND_KEYS = ['prefs', 'likes', 'recents', 'signals', 'profile', 'wallpaper'];
+
+function backupFrontendPayload() {
+  const data = {};
+  BACKUP_FRONTEND_KEYS.forEach((name) => {
+    const value = readStore(STORE[name], null);
+    if (value != null) data[name] = value;
+  });
+  return data;
+}
+
+async function exportBackup() {
+  if (!hasNativeDialogs()) {
+    toast('La copia de seguridad está disponible en la app de escritorio.', 'download');
+    return;
+  }
+  try {
+    const result = await inv('export_backup', {
+      frontend: backupFrontendPayload(),
+      streams: state.stream.tracks || [],
+      playlists: state.userPlaylists || [],
+    });
+    if (!result) return;
+    toast(`Copia guardada: ${plural(Number(result.playlists) || 0, 'playlist', 'playlists')}, ${plural(state.likes.length, 'Me gusta', 'Me gusta')} y tus ajustes.`, 'download', 5600);
+  } catch (error) {
+    toast(`No se pudo guardar la copia. ${esc(error?.message || error || '')}`, 'bell', 5600);
+  }
+}
+
+async function importBackup() {
+  if (!hasNativeDialogs() || state.ui.restoringBackup) return;
+  if (!window.confirm('Restaurar una copia sustituye tus playlists, Me gusta, historial, preferencias y ajustes por los de la copia. Tus archivos de música no se tocan. ¿Continuar?')) return;
+  // Nada de guardados diferidos a partir de aquí: pisarían la copia restaurada.
+  state.ui.restoringBackup = true;
+  [streamsSaveTimer, playlistsSaveTimer, catalogSaveTimer, stateMirrorTimer, sessionSaveTimer].forEach((timer) => window.clearTimeout(timer));
+  let result = null;
+  try {
+    result = await inv('import_backup');
+  } catch (error) {
+    state.ui.restoringBackup = false;
+    toast(`No se pudo restaurar la copia. ${esc(error?.message || error || '')}`, 'bell', 6400);
+    return;
+  }
+  if (!result) {
+    state.ui.restoringBackup = false;
+    return;
+  }
+  const frontend = result.frontend && typeof result.frontend === 'object' ? result.frontend : {};
+  BACKUP_FRONTEND_KEYS.forEach((name) => {
+    try {
+      if (frontend[name] != null) localStorage.setItem(STORE[name], JSON.stringify(frontend[name]));
+      else localStorage.removeItem(STORE[name]);
+    } catch (_) {}
+  });
+  // En la app de escritorio el catálogo vive en disco (ya restaurado); se quitan
+  // copias antiguas de localStorage y la sesión, que apuntaría a otra cola.
+  [STORE.playlists, STORE.streams, STORE.session].forEach((key) => {
+    try { localStorage.removeItem(key); } catch (_) {}
+  });
+  try { await inv('save_user_state', { snapshot: userStateSnapshot() }); } catch (_) {}
+  try { await inv('save_playback_session', { session: { trackId: '', queue: [], savedAt: Date.now() } }); } catch (_) {}
+  toast(`Copia restaurada: ${plural(Number(result.playlists) || 0, 'playlist', 'playlists')}. Recargando Davusic…`, 'check', 4000);
+  window.setTimeout(() => window.location.reload(), 900);
+}
+
+function renderBackupSettings() {
+  const desktop = hasNativeDialogs();
+  return `<div class="settings-group">
+    <div class="settings-group__title">${icon('download')} Copia de seguridad</div>
+    <div class="settings-row">
+      <div class="settings-row__copy"><strong>Guardar una copia</strong><span>Un archivo JSON con tus playlists, Me gusta, historial, preferencias, perfil, fuentes y ajustes de audio. Tu música no se copia.</span></div>
+      <div class="settings-row__control"><button class="link-btn" data-backup-export ${desktop ? '' : 'disabled'}>${icon('download')} Exportar</button></div>
+    </div>
+    <div class="settings-row">
+      <div class="settings-row__copy"><strong>Restaurar una copia</strong><span>Sustituye los datos actuales por los de la copia y recarga Davusic.</span></div>
+      <div class="settings-row__control"><button class="link-btn" data-backup-import ${desktop ? '' : 'disabled'}>${icon('refresh')} Restaurar</button></div>
+    </div>
+    <p class="settings-note">${desktop ? 'Además, Davusic guarda en disco una copia de tus Me gusta e historial por si el WebView pierde sus datos.' : 'Disponible en la app de escritorio (Linux y Windows).'}</p>
+  </div>`;
+}
+
 /* ---------- acciones del menú de pista ---------- */
 
 async function handleTrackMenuAction(action) {
   const trackId = state.ui.menuTrack;
+  const playlistId = state.ui.menuPlaylist;
   const track = trackFromId(trackId);
   if (!track) {
     closeMenus();
+    return;
+  }
+  if (action === 'remove-playlist') {
+    closeMenus();
+    removeTrackFromPlaylist(playlistId, trackId);
     return;
   }
   if (action === 'playlist') {
@@ -5497,7 +6133,9 @@ function handleDocumentClick(event) {
 
   const inTrackMenu = target.closest('#trackMenu');
   const inAddMenu = target.closest('#addMenu');
-  if (!inTrackMenu && !target.closest('[data-more-track]')) {
+  // El botón «Más opciones» del inmersivo abre el menú en este mismo clic: no se
+  // debe cerrar justo después (antes el menú nunca llegaba a verse).
+  if (!inTrackMenu && !target.closest('[data-more-track], #immersiveMenu')) {
     if (els.trackMenu) els.trackMenu.hidden = true;
     state.ui.menuTrack = null;
   }
@@ -5505,6 +6143,52 @@ function handleDocumentClick(event) {
     if (els.addMenu) els.addMenu.hidden = true;
     state.ui.addMenuTrack = null;
   }
+
+  if (!target.closest('#sleepMenu') && !target.closest('#sleepBtn') && !target.closest('[data-sleep-open]')) closeSleepMenu();
+
+  if (target.closest('[data-update-start]')) {
+    target.closest('.toast')?.remove();
+    startUpdate();
+    return;
+  }
+  if (target.closest('[data-update-later]')) {
+    target.closest('.toast')?.remove();
+    if (state.updates.info?.version) {
+      state.prefs.updateDismissed = state.updates.info.version;
+      savePrefs();
+    }
+    return;
+  }
+  if (target.closest('[data-update-check]')) {
+    checkForUpdates({ silent: false });
+    return;
+  }
+  const autoToggle = target.closest('[data-update-auto-toggle]');
+  if (autoToggle) {
+    state.prefs.updateAuto = state.prefs.updateAuto === false;
+    savePrefs();
+    refreshUpdateViews();
+    return;
+  }
+
+  const undoRemoval = target.closest('[data-undo-playlist-remove]');
+  if (undoRemoval) {
+    undoRemoval.closest('.toast')?.remove();
+    undoPlaylistRemoval();
+    return;
+  }
+  const sleepOpen = target.closest('#sleepBtn, [data-sleep-open]');
+  if (sleepOpen) {
+    openSleepMenu(sleepOpen);
+    return;
+  }
+  const sleepMinutes = target.closest('[data-sleep-minutes]');
+  if (sleepMinutes) {
+    setSleepTimer('time', Number(sleepMinutes.dataset.sleepMinutes));
+    return;
+  }
+  if (target.closest('[data-sleep-track]')) { setSleepTimer('track'); return; }
+  if (target.closest('[data-sleep-cancel]')) { setSleepTimer(''); return; }
 
   if (handleSpotifyAction(target)) return;
 
@@ -5682,6 +6366,17 @@ function handleDocumentClick(event) {
     return;
   }
 
+  const queueRemove = target.closest('[data-queue-remove]');
+  if (queueRemove) {
+    event.preventDefault();
+    removeFromQueue(Number(queueRemove.dataset.queueRemove));
+    return;
+  }
+  if (target.closest('[data-queue-clear]')) {
+    clearUpcomingQueue();
+    return;
+  }
+
   const queueItem = target.closest('[data-queue-index]');
   if (queueItem) {
     if (Date.now() - queueDropAt < 300) return;
@@ -5745,6 +6440,16 @@ function handleDocumentClick(event) {
   const coverBtn = target.closest('[data-edit-playlist-cover]');
   if (coverBtn) {
     editPlaylistCover(coverBtn.dataset.editPlaylistCover);
+    return;
+  }
+  const editPlaylist = target.closest('[data-edit-playlist]');
+  if (editPlaylist) {
+    openPlaylistModal(null, { editId: editPlaylist.dataset.editPlaylist });
+    return;
+  }
+  const m3uPlaylist = target.closest('[data-m3u-playlist]');
+  if (m3uPlaylist) {
+    exportPlaylistM3u(m3uPlaylist.dataset.m3uPlaylist);
     return;
   }
   if (target.closest('[data-import]')) { openImportModal('library'); return; }
@@ -5968,6 +6673,7 @@ function handleGlobalKeydown(event) {
   }
 
   if (key === 'Escape') {
+    if (sleepMenuEl() && !sleepMenuEl().hidden) { closeSleepMenu(); return; }
     if (els.immersive && !els.immersive.hidden) { closeImmersive(); return; }
     if (els.trackMenu && !els.trackMenu.hidden) { closeMenus(); return; }
     if (els.addMenu && !els.addMenu.hidden) { closeMenus(); return; }
@@ -5983,6 +6689,14 @@ function handleGlobalKeydown(event) {
   }
 
   if (isEditableTarget(target)) return;
+  if ((key === 'Delete' || key === 'Backspace') && target instanceof Element) {
+    const queueItem = target.closest('[data-queue-index]');
+    if (queueItem) {
+      event.preventDefault();
+      removeFromQueue(Number(queueItem.dataset.queueIndex));
+      return;
+    }
+  }
   if (target instanceof Element && target.closest('button, a, [role="slider"], [role="button"]')) return;
 
   if (key === ' ' || key === 'Spacebar') {
@@ -8410,6 +9124,44 @@ async function exportExportifyLibrary() {
   }
 }
 
+function hasNativeDialogs() {
+  return IS_TAURI && state.runtime?.native_dialogs !== false;
+}
+
+function m3uTrackPayload(track) {
+  if (!track) return null;
+  return {
+    title: String(track.title || ''),
+    artist: String(track.artist || ''),
+    album: String(track.album || ''),
+    duration: Number(track.duration) || 0,
+    uri: String(track.uri || (track.source === 'stream' ? track.src || '' : '')),
+    path: track.source === 'local' ? String(track.path || '') : '',
+  };
+}
+
+async function exportPlaylistM3u(id) {
+  if (!hasNativeDialogs()) {
+    toast('La exportación M3U8 está disponible en la app de escritorio.', 'download');
+    return;
+  }
+  const playlist = playlistById(id);
+  const tracks = (playlist?.track_ids || []).map((tid) => m3uTrackPayload(trackFromId(tid))).filter(Boolean);
+  if (!playlist || !tracks.length) {
+    toast('Esta playlist no tiene canciones para exportar.', 'bell', 4200);
+    return;
+  }
+  try {
+    const result = await inv('export_playlist_m3u8', { playlist: { name: String(playlist.name || 'Playlist'), tracks } });
+    if (!result) return;
+    const skipped = Math.max(0, (Number(result.total) || 0) - (Number(result.written) || 0));
+    const note = skipped ? ` · ${plural(skipped, 'canción sin archivo ni enlace omitida', 'canciones sin archivo ni enlace omitidas')}` : '';
+    toast(`<strong>${esc(playlist.name)}</strong> exportada como M3U8${note}.`, 'download', 5600);
+  } catch (error) {
+    toast(`No se pudo exportar. ${esc(error?.message || error || '')}`, 'bell', 5600);
+  }
+}
+
 async function exportExportifyPlaylist(id) {
   if (!IS_TAURI) {
     toast('La exportación está disponible en la app de escritorio.', 'download');
@@ -9449,6 +10201,9 @@ function bindWindowControls() {
       await persistSession(true);
     } catch (_) {}
     try {
+      await flushStateMirror();
+    } catch (_) {}
+    try {
       await win.destroy();
     } catch (_) {
       closing = false;
@@ -9495,8 +10250,9 @@ function bindWindowControls() {
   } catch (_) {}
 
   window.addEventListener('beforeunload', () => {
-    if (state.ui.factoryResetting) return;
+    if (dataLocked()) return;
     persistSession(false);
+    if (stateMirrorTimer) flushStateMirror();
   });
 
   syncWindowState();
@@ -9566,6 +10322,11 @@ async function bindTauriEvents() {
     ensureLyrics(nextTrackObj);
     if (wantsRadio(p.context)) fillRadioQueue(tid);
     scheduleSessionSave();
+    if (sleepTimer.mode === 'track') {
+      // El motor encadenó la siguiente antes de activar el temporizador.
+      finishSleepTimer();
+      return;
+    }
     prefetchUpcoming();
   });
   onEvent('exportify-captured', (event) => {
@@ -9595,6 +10356,7 @@ async function bindTauriEvents() {
     const message = event?.payload?.message || event?.payload || 'Error de reproducción';
     toast(esc(message), 'bell', 4500);
   });
+  onEvent('update-progress', (event) => handleUpdateProgress(event?.payload));
   onEvent('wallpaper-progress', (event) => handleWallpaperProgress(event?.payload));
   onEvent('import-match-progress', (event) => handleImportMatchProgress(event?.payload));
   onEvent('import-download-progress', (event) => handleImportDownloadProgress(event?.payload));
@@ -9607,6 +10369,9 @@ async function bindTauriEvents() {
     state.prefs.volume = volume;
     savePrefs();
     updatePlayerUI();
+    // Aplica el volumen también al <audio> (demo, archivos del dispositivo) y
+    // publica el valor en MPRIS, que si no seguía mostrando el anterior.
+    ensureEngineVolume();
   });
   onEvent('mpris-action', (event) => {
     const payload = event?.payload || {};
@@ -9622,9 +10387,15 @@ async function bindTauriEvents() {
       updatePlayerUI();
     }
     else if (action === 'seek') seekTo(Number(payload.position) || 0);
-    else if (action === 'loop-off') { state.player.repeat = 'off'; updatePlayerUI(); }
-    else if (action === 'loop-all') { state.player.repeat = 'all'; updatePlayerUI(); }
-    else if (action === 'loop-one') { state.player.repeat = 'one'; updatePlayerUI(); }
+    else if (action === 'seek-relative') seekTo(state.player.position + (Number(payload.offset) || 0));
+    else if (action === 'loop-off' || action === 'loop-all' || action === 'loop-one') {
+      state.player.repeat = action.slice(5);
+      clearBackendNextQueue();
+      if (state.player.playing) prefetchUpcoming();
+      updatePlayerUI();
+      scheduleSessionSave();
+      syncPlaybackModes();
+    }
     else if (action === 'shuffle-on') setShuffle(true);
     else if (action === 'shuffle-off') setShuffle(false);
   });
@@ -9925,6 +10696,9 @@ function hydrateState() {
   prefs.librarySort = ['title', 'artist', 'album', 'recent'].includes(prefs.librarySort) ? prefs.librarySort : 'title';
   prefs.fontPack = FONT_PACKS.some((item) => item.id === prefs.fontPack) ? prefs.fontPack : DEFAULT_PREFS.fontPack;
   prefs.resumeSession = prefs.resumeSession === false ? false : true;
+  prefs.updateAuto = prefs.updateAuto !== false;
+  prefs.updateCheckedAt = Number(prefs.updateCheckedAt) || 0;
+  prefs.updateDismissed = typeof prefs.updateDismissed === 'string' ? prefs.updateDismissed.slice(0, 32) : '';
   state.prefs = prefs;
 
   const likes = readStore(STORE.likes, []);
@@ -10003,6 +10777,7 @@ async function loadDemo() {
 
 async function boot() {
   try {
+    const recoveredState = await restoreMirroredState();
     hydrateState();
     applyPrefs();
     document.body.classList.add(IS_TAURI ? 'is-tauri' : 'is-browser');
@@ -10070,6 +10845,11 @@ async function boot() {
     if (state.runtime?.mobile) {
       toast('Davusic listo para móvil y tablet: busca y streamea canciones sin yt-dlp, carga música del dispositivo o importa listas.', 'shield', 5600);
     }
+    if (recoveredState) {
+      toast('Se recuperaron tus Me gusta, historial y preferencias desde la copia en disco.', 'shield', 5600);
+    }
+    // Primera vez con esta versión: crea la copia en disco de lo que había en el WebView.
+    scheduleStateMirror();
 
     if (IS_TAURI) {
       state.player.loading = false;
@@ -10079,6 +10859,7 @@ async function boot() {
       bindNativeDragDrop();
       ensureWallpaperThemes();
       await restoreSession();
+      scheduleUpdateCheck();
     } else {
       await restoreSession();
     }
@@ -10088,7 +10869,9 @@ async function boot() {
   } catch (error) {
     console.error('Davusic: fallo al arrancar', error);
     if (els.view) {
-      els.view.innerHTML = emptyState('bell', 'Algo no ha ido bien', 'La interfaz no pudo arrancar. Revisa la consola o reinicia Davusic.', '<button class="btn btn--primary" onclick="location.reload()">Reintentar</button>');
+      // Sin `onclick` en línea: la CSP (script-src 'self') lo bloquea y el botón no hacía nada.
+      els.view.innerHTML = emptyState('bell', 'Algo no ha ido bien', 'La interfaz no pudo arrancar. Revisa la consola o reinicia Davusic.', '<button class="btn btn--primary" data-boot-retry>Reintentar</button>');
+      qs('[data-boot-retry]', els.view)?.addEventListener('click', () => window.location.reload());
     }
     toast(`No se pudo iniciar Davusic. ${esc(error?.message || error || '')}`, 'bell', 6000);
   }

@@ -246,6 +246,12 @@ pub struct PlaybackRequest {
     pub replay_gain_album_db: Option<f32>,
     #[serde(default)]
     pub replay_gain_album_peak: Option<f32>,
+    /// Cargar la pista en pausa (restaurar la sesión al abrir la app).
+    #[serde(default)]
+    pub start_paused: bool,
+    /// Segundo en el que empezar; 0 desde el principio.
+    #[serde(default)]
+    pub start_position: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

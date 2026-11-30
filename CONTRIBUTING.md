@@ -24,6 +24,7 @@ El proyecto requiere Rust 1.95 o superior. Para comprobar la sintaxis del fronte
 cargo build
 cargo test
 node --check frontend/app.js
+./scripts/test-frontend.sh   # interfaz en un navegador sin ventana (Node 22+)
 ./target/debug/davusic
 ```
 
@@ -71,6 +72,7 @@ Antes de enviar:
 ```bash
 cargo test
 node --check frontend/app.js
+./scripts/test-frontend.sh
 cargo build --release
 ```
 

@@ -35,38 +35,38 @@ pub fn custom_protocol_origin(scheme: &str) -> String {
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(any(target_os = "android", target_os = "ios", target_os = "windows"))]
 static APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
 
-/// Guarda el `AppHandle` para abrir enlaces con el plugin nativo en móvil.
+/// Guarda el `AppHandle` para usar el plugin `opener` (móvil y Windows).
 pub fn register_app(app: &tauri::AppHandle) {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(any(target_os = "android", target_os = "ios", target_os = "windows"))]
     {
         let _ = APP_HANDLE.set(app.clone());
     }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "windows")))]
     {
         let _ = app;
     }
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", target_os = "windows"))]
+fn registered_app() -> Result<&'static tauri::AppHandle, String> {
+    APP_HANDLE
+        .get()
+        .ok_or_else(|| "Davusic todavía se está iniciando.".to_string())
+}
+
 pub fn open_url(url: &str) -> Result<(), String> {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    // En Windows no se usa `cmd /C start`: la consola interpreta `&`, `|` o `^`
+    // dentro de la URL (cortaba los enlaces con varios parámetros y permitía
+    // ejecutar órdenes). El plugin llama a ShellExecute directamente.
+    #[cfg(any(target_os = "android", target_os = "ios", target_os = "windows"))]
     {
         use tauri_plugin_opener::OpenerExt;
-        let app = APP_HANDLE
-            .get()
-            .ok_or_else(|| "Davusic todavía se está iniciando.".to_string())?;
-        app.opener()
+        registered_app()?
+            .opener()
             .open_url(url, None::<&str>)
-            .map_err(|error| format!("No se pudo abrir el navegador: {error}"))
-    }
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
-            .map(|_| ())
             .map_err(|error| format!("No se pudo abrir el navegador: {error}"))
     }
     #[cfg(target_os = "macos")]
@@ -95,15 +95,12 @@ pub fn reveal_in_folder(path: &Path) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let mut command = std::process::Command::new("explorer.exe");
-        if path.is_dir() {
-            command.arg(path);
-        } else {
-            command.arg(format!("/select,{}", path.to_string_lossy()));
-        }
-        command
-            .spawn()
-            .map(|_| ())
+        // Abre el Explorador en la carpeta y selecciona el elemento (sin que
+        // `explorer.exe` malinterprete comas o espacios de la ruta).
+        use tauri_plugin_opener::OpenerExt;
+        registered_app()?
+            .opener()
+            .reveal_item_in_dir(path)
             .map_err(|error| format!("No se pudo abrir la carpeta: {error}"))
     }
     #[cfg(target_os = "macos")]

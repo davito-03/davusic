@@ -4,15 +4,16 @@ use std::fs;
 use std::io::BufReader;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lofty::file::AudioFile;
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::source::SeekError;
 use rodio::{
-    ChannelCount, Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Sample, SampleRate, Source,
+    ChannelCount, CpalError, CpalErrorKind, Decoder, DeviceSinkBuilder, MixerDeviceSink, Player,
+    Sample, SampleRate, Source,
 };
 use tauri::{AppHandle, Emitter};
 
@@ -33,7 +34,7 @@ pub struct DspShared {
 
 impl DspShared {
     pub fn from_settings(settings: &AudioSettings) -> Self {
-        let shared = Self {
+        Self {
             eq_enabled: AtomicBool::new(settings.eq_enabled),
             eq_gains_cd: std::array::from_fn(|i| {
                 let db = settings.eq_bands.get(i).copied().unwrap_or(0.0);
@@ -41,8 +42,7 @@ impl DspShared {
             }),
             replay_gain_mode: AtomicI32::new(encode_rg_mode(&settings.replay_gain)),
             revision: AtomicU64::new(1),
-        };
-        shared
+        }
     }
 
     pub fn update(&self, settings: &AudioSettings) {
@@ -386,12 +386,104 @@ impl<S: Source> Source for DspSource<S> {
     }
 }
 
+// ---------- cancelación de pistas encoladas ----------
+
+/// Envoltorio que permite retirar una pista ya anexada a la cola de un `Player`.
+///
+/// rodio no deja quitar fuentes de en medio de su cola: para el gapless la
+/// siguiente canción se encadena detrás de la actual y, si el usuario cambia la
+/// cola, esa canción sonaría igualmente («pista fantasma»). Al cancelarla deja de
+/// producir muestras y el reproductor salta a lo siguiente sin cortar la actual.
+struct Cancellable<S> {
+    inner: S,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl<S> Cancellable<S> {
+    fn new(inner: S, cancelled: Arc<AtomicBool>) -> Self {
+        Self { inner, cancelled }
+    }
+
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+impl<S: Source> Iterator for Cancellable<S> {
+    type Item = Sample;
+
+    #[inline]
+    fn next(&mut self) -> Option<Sample> {
+        if self.is_cancelled() {
+            None
+        } else {
+            self.inner.next()
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.is_cancelled() {
+            (0, Some(0))
+        } else {
+            self.inner.size_hint()
+        }
+    }
+}
+
+impl<S: Source> Source for Cancellable<S> {
+    #[inline]
+    fn current_span_len(&self) -> Option<usize> {
+        if self.is_cancelled() {
+            Some(0)
+        } else {
+            self.inner.current_span_len()
+        }
+    }
+
+    #[inline]
+    fn channels(&self) -> ChannelCount {
+        self.inner.channels()
+    }
+
+    #[inline]
+    fn sample_rate(&self) -> SampleRate {
+        self.inner.sample_rate()
+    }
+
+    #[inline]
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        self.inner.try_seek(pos)
+    }
+}
+
 // ---------- control y bucle de audio ----------
+
+/// Se llama cuando el motor pasa solo a la siguiente pista (gapless o crossfade)
+/// para que MPRIS y otros observadores muestren la canción que suena de verdad.
+pub type AdvanceHook = Arc<dyn Fn(&PlaybackRequest, f64) + Send + Sync>;
+
+/// Se llama cuando la reproducción se detiene sola (fin de la cola o salida de
+/// audio perdida) con la posición en la que quedó.
+pub type StopHook = Arc<dyn Fn(f64) + Send + Sync>;
+
+/// Avisos del motor a quien lo observa (MPRIS).
+#[derive(Clone, Default)]
+struct EngineHooks {
+    advanced: Option<AdvanceHook>,
+    stopped: Option<StopHook>,
+}
 
 #[derive(Clone)]
 pub struct AudioHandle {
     tx: Sender<AudioCmd>,
     dsp: Arc<DspShared>,
+    hooks: Arc<parking_lot::Mutex<EngineHooks>>,
 }
 
 enum AudioCmd {
@@ -425,13 +517,25 @@ enum AudioCmd {
 impl AudioHandle {
     pub fn spawn(app: AppHandle, paths: Paths, initial: AudioSettings) -> Self {
         let dsp = Arc::new(DspShared::from_settings(&initial));
+        let hooks = Arc::new(parking_lot::Mutex::new(EngineHooks::default()));
         let (tx, rx) = mpsc::channel();
         let thread_dsp = dsp.clone();
+        let thread_hooks = hooks.clone();
         std::thread::Builder::new()
             .name("davusic-audio".into())
-            .spawn(move || audio_loop(app, paths, rx, thread_dsp, initial))
+            .spawn(move || audio_loop(app, paths, rx, thread_dsp, initial, thread_hooks))
             .ok();
-        Self { tx, dsp }
+        Self { tx, dsp, hooks }
+    }
+
+    /// Registra el aviso de cambio automático de pista (gapless o crossfade).
+    pub fn set_advance_hook(&self, hook: AdvanceHook) {
+        self.hooks.lock().advanced = Some(hook);
+    }
+
+    /// Registra el aviso de parada automática (fin de la cola, salida perdida).
+    pub fn set_stop_hook(&self, hook: StopHook) {
+        self.hooks.lock().stopped = Some(hook);
     }
 
     pub fn play(&self, request: PlaybackRequest) -> Result<f64, String> {
@@ -529,6 +633,23 @@ impl AudioHandle {
     }
 }
 
+fn device_name(device: &rodio::Device) -> Option<String> {
+    device
+        .description()
+        .ok()
+        .map(|desc| desc.name().trim().to_string())
+        .filter(|name| !name.is_empty())
+}
+
+/// El controlador «null» de ALSA acepta audio y lo descarta: abrirlo como
+/// respaldo dejaría la app «sonando» en silencio.
+fn is_null_device(device: &rodio::Device) -> bool {
+    device
+        .description()
+        .ok()
+        .is_some_and(|desc| desc.driver().is_some_and(|driver| driver == "null"))
+}
+
 pub fn list_output_devices() -> Vec<AudioDeviceInfo> {
     let host = rodio::cpal::default_host();
     let default_id = host.default_output_device().map(|d| d.id());
@@ -538,14 +659,13 @@ pub fn list_output_devices() -> Vec<AudioDeviceInfo> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for dev in devices {
-        let Ok(desc) = dev.description() else {
-            continue;
-        };
-        if desc.driver().is_some_and(|driver| driver == "null") {
+        if is_null_device(&dev) {
             continue;
         }
-        let name = desc.name().trim().to_string();
-        if name.is_empty() || !seen.insert(name.clone()) {
+        let Some(name) = device_name(&dev) else {
+            continue;
+        };
+        if !seen.insert(name.clone()) {
             continue;
         }
         out.push(AudioDeviceInfo {
@@ -561,29 +681,83 @@ pub fn list_output_devices() -> Vec<AudioDeviceInfo> {
     out
 }
 
-fn open_sink(requested: Option<&str>) -> Result<(MixerDeviceSink, Option<String>), String> {
+/// Errores de cpal que significan que la salida ya no existe y hay que abrir otra.
+fn is_fatal_stream_error(kind: CpalErrorKind) -> bool {
+    matches!(
+        kind,
+        CpalErrorKind::DeviceNotAvailable
+            | CpalErrorKind::HostUnavailable
+            | CpalErrorKind::StreamInvalidated
+    )
+}
+
+/// Abre una salida y vigila sus errores: si el dispositivo desaparece (auriculares
+/// Bluetooth, DAC USB…) se marca `lost` para que el motor abra otra salida.
+fn watched_sink(device: rodio::Device, lost: &Arc<AtomicBool>) -> Result<MixerDeviceSink, String> {
+    let flag = lost.clone();
+    let mut sink = DeviceSinkBuilder::from_device(device)
+        .map_err(|error| error.to_string())?
+        .with_error_callback(move |error: CpalError| {
+            if is_fatal_stream_error(error.kind()) {
+                flag.store(true, Ordering::Release);
+            }
+        })
+        .open_sink_or_fallback()
+        .map_err(|error| error.to_string())?;
+    sink.log_on_drop(false);
+    Ok(sink)
+}
+
+fn open_sink(
+    requested: Option<&str>,
+    lost: &Arc<AtomicBool>,
+) -> Result<(MixerDeviceSink, Option<String>), String> {
+    let host = rodio::cpal::default_host();
     if let Some(target) = requested.map(str::trim).filter(|name| !name.is_empty()) {
-        let host = rodio::cpal::default_host();
         if let Ok(devices) = host.output_devices() {
             for dev in devices {
-                if let Ok(desc) = dev.description() {
-                    if desc.name() == target {
-                        let sink = DeviceSinkBuilder::from_device(dev)
-                            .and_then(|b| b.open_sink_or_fallback())
-                            .map_err(|e| format!("No se pudo abrir «{target}»: {e}"))?;
-                        return Ok((sink, Some(target.to_string())));
-                    }
+                if device_name(&dev).as_deref() == Some(target) {
+                    let sink = watched_sink(dev, lost)
+                        .map_err(|error| format!("No se pudo abrir «{target}»: {error}"))?;
+                    return Ok((sink, Some(target.to_string())));
                 }
             }
         }
         return Err(format!("No se encontró el dispositivo «{target}»."));
     }
-    let sink = DeviceSinkBuilder::open_default_sink()
-        .map_err(|error| format!("No se pudo abrir la salida de audio: {error}"))?;
-    let active_name = rodio::cpal::default_host()
-        .default_output_device()
-        .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()));
-    Ok((sink, active_name))
+    // Salida predeterminada y, si falla, la primera que funcione.
+    let mut first_error = None;
+    if let Some(dev) = host.default_output_device() {
+        let name = device_name(&dev);
+        match watched_sink(dev, lost) {
+            Ok(sink) => return Ok((sink, name)),
+            Err(error) => first_error = Some(error),
+        }
+    }
+    if let Ok(devices) = host.output_devices() {
+        for dev in devices {
+            if is_null_device(&dev) {
+                continue;
+            }
+            let name = device_name(&dev);
+            match watched_sink(dev, lost) {
+                Ok(sink) => return Ok((sink, name)),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+    }
+    Err(format!(
+        "No se pudo abrir la salida de audio: {}",
+        first_error.unwrap_or_else(|| "no hay dispositivos de salida".into())
+    ))
+}
+
+fn clean_device_name(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
 }
 
 #[derive(Clone)]
@@ -596,7 +770,16 @@ struct TrackSlot {
 
 struct QueuedSlot {
     slot: TrackSlot,
-    appended_gapless: bool,
+    /// `Some` si la pista va encadenada (gapless) detrás de la actual en el mismo
+    /// `Player`; el indicador permite retirarla. `None` si espera en el `Player`
+    /// inactivo para un crossfade.
+    gapless_cancel: Option<Arc<AtomicBool>>,
+}
+
+impl QueuedSlot {
+    fn has_started(&self) -> bool {
+        self.slot.telemetry.started.load(Ordering::Acquire)
+    }
 }
 
 struct CrossfadeState {
@@ -606,23 +789,37 @@ struct CrossfadeState {
 }
 
 struct EngineRig {
-    _sink: MixerDeviceSink,
+    sink: MixerDeviceSink,
     active_device: Option<String>,
     players: [Player; 2],
     active_idx: usize,
+    lost: Arc<AtomicBool>,
 }
 
 impl EngineRig {
     fn build(requested_device: Option<&str>) -> Result<Self, String> {
-        let (sink, active_device) = open_sink(requested_device)?;
-        let p0 = Player::connect_new(sink.mixer());
-        let p1 = Player::connect_new(sink.mixer());
+        let lost = Arc::new(AtomicBool::new(false));
+        let (sink, active_device) = open_sink(requested_device, &lost)?;
+        let players = [
+            Player::connect_new(sink.mixer()),
+            Player::connect_new(sink.mixer()),
+        ];
         Ok(Self {
-            _sink: sink,
+            sink,
             active_device,
-            players: [p0, p1],
+            players,
             active_idx: 0,
+            lost,
         })
+    }
+
+    /// Abre el dispositivo pedido y, si no está, la salida predeterminada.
+    fn build_or_default(requested_device: Option<&str>) -> Result<Self, String> {
+        match Self::build(requested_device) {
+            Ok(rig) => Ok(rig),
+            Err(error) if requested_device.is_some() => Self::build(None).map_err(|_| error),
+            Err(error) => Err(error),
+        }
     }
 
     fn active(&self) -> &Player {
@@ -633,9 +830,24 @@ impl EngineRig {
         &self.players[1 - self.active_idx]
     }
 
-    fn clear_all(&self) {
-        self.players[0].clear();
-        self.players[1].clear();
+    /// Sustituye un reproductor por otro vacío. A diferencia de `Player::clear`,
+    /// no espera a que el hilo de salida procese la orden: si el dispositivo se ha
+    /// perdido, `clear` se quedaría bloqueado para siempre y con él todo el motor.
+    fn reset_player(&mut self, idx: usize) {
+        self.players[idx] = Player::connect_new(self.sink.mixer());
+    }
+
+    fn reset_inactive(&mut self) {
+        self.reset_player(1 - self.active_idx);
+    }
+
+    fn reset_all(&mut self) {
+        self.reset_player(0);
+        self.reset_player(1);
+    }
+
+    fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
     }
 }
 
@@ -662,395 +874,597 @@ fn audio_loop(
     rx: Receiver<AudioCmd>,
     dsp: Arc<DspShared>,
     initial: AudioSettings,
+    hooks: Arc<parking_lot::Mutex<EngineHooks>>,
 ) {
     #[cfg(target_os = "ios")]
     configure_ios_audio_session();
-    let mut requested_device = initial.audio_device.clone();
-    let mut rig =
-        match EngineRig::build(requested_device.as_deref()).or_else(|_| EngineRig::build(None)) {
-            Ok(rig) => rig,
-            Err(message) => {
-                let _ = app.emit("playback-error", serde_json::json!({ "message": message }));
-                drain_no_device(rx);
-                return;
-            }
-        };
-
-    let mut volume: f32 = 1.0;
-    let mut crossfade_secs: f32 = initial.crossfade_secs.clamp(0.0, 8.0);
-    let mut current: Option<TrackSlot> = None;
-    let mut queued: Option<QueuedSlot> = None;
-    let mut crossfade: Option<CrossfadeState> = None;
-    let mut ended_pending = false;
-    let mut last_playing = false;
+    let mut requested_device = clean_device_name(initial.audio_device.as_deref());
+    let Some((rig, mut pending)) = open_rig_or_wait(&app, &rx, &mut requested_device) else {
+        return;
+    };
+    let mut engine = Engine {
+        app,
+        paths,
+        dsp,
+        hooks,
+        rig,
+        requested_device,
+        volume: 1.0,
+        crossfade_secs: initial.crossfade_secs.clamp(0.0, 8.0),
+        current: None,
+        queued: None,
+        crossfade: None,
+        ended_pending: false,
+        last_playing: false,
+        last_recovery: None,
+    };
 
     loop {
-        // Pista terminada y sin nada encolado: no hay transiciones que vigilar.
-        let finished = current.is_some()
-            && !last_playing
-            && queued.is_none()
-            && crossfade.is_none()
-            && rig.active().empty();
-        let idle_or_paused = current.is_none()
+        let event = match pending.take() {
+            Some(cmd) => Ok(cmd),
+            None => match engine.wait_timeout() {
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                Some(ms) => rx.recv_timeout(Duration::from_millis(ms)),
+            },
+        };
+        engine.check_device();
+        match event {
+            Ok(cmd) => engine.handle(cmd),
+            Err(RecvTimeoutError::Timeout) => engine.tick(),
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+/// Abre la salida de audio. Si no hay ninguna (PipeWire aún arrancando, sin
+/// tarjeta, auriculares desconectados…) responde con error a cada orden y vuelve
+/// a intentarlo cuando se pide reproducir o cambiar de dispositivo, en lugar de
+/// dejar el motor inservible hasta reiniciar la app.
+fn open_rig_or_wait(
+    app: &AppHandle,
+    rx: &Receiver<AudioCmd>,
+    requested: &mut Option<String>,
+) -> Option<(EngineRig, Option<AudioCmd>)> {
+    let message = match EngineRig::build_or_default(requested.as_deref()) {
+        Ok(rig) => return Some((rig, None)),
+        Err(message) => message,
+    };
+    let _ = app.emit("playback-error", serde_json::json!({ "message": message }));
+    loop {
+        let cmd = rx.recv().ok()?;
+        let retry = match &cmd {
+            AudioCmd::Play { .. } => true,
+            AudioCmd::ApplySettings { settings, .. } => {
+                *requested = clean_device_name(settings.audio_device.as_deref());
+                true
+            }
+            _ => false,
+        };
+        if retry {
+            if let Ok(rig) = EngineRig::build_or_default(requested.as_deref()) {
+                return Some((rig, Some(cmd)));
+            }
+        }
+        reply_without_device(cmd);
+    }
+}
+
+fn reply_without_device(cmd: AudioCmd) {
+    const NO_DEVICE: &str = "No hay salida de audio disponible.";
+    match cmd {
+        AudioCmd::Play { reply, .. } => {
+            let _ = reply.send(Err(NO_DEVICE.into()));
+        }
+        AudioCmd::QueueNext { reply, .. }
+        | AudioCmd::Pause(reply)
+        | AudioCmd::Resume(reply)
+        | AudioCmd::Stop(reply)
+        | AudioCmd::Seek { reply, .. }
+        | AudioCmd::Volume { reply, .. } => {
+            let _ = reply.send(Err(NO_DEVICE.into()));
+        }
+        AudioCmd::ApplySettings { reply, .. } => {
+            let _ = reply.send(Err(NO_DEVICE.into()));
+        }
+        AudioCmd::Query(reply) => {
+            let _ = reply.send(PlayerSnapshot {
+                error: Some(NO_DEVICE.into()),
+                ..Default::default()
+            });
+        }
+        AudioCmd::ClearQueued => {}
+    }
+}
+
+/// Estado del hilo de audio: salida, pista actual, siguiente y fundido.
+struct Engine {
+    app: AppHandle,
+    paths: Paths,
+    dsp: Arc<DspShared>,
+    hooks: Arc<parking_lot::Mutex<EngineHooks>>,
+    rig: EngineRig,
+    requested_device: Option<String>,
+    volume: f32,
+    crossfade_secs: f32,
+    current: Option<TrackSlot>,
+    queued: Option<QueuedSlot>,
+    crossfade: Option<CrossfadeState>,
+    ended_pending: bool,
+    last_playing: bool,
+    last_recovery: Option<Instant>,
+}
+
+impl Engine {
+    /// Milisegundos hasta la próxima revisión de transiciones, o `None` si no hay
+    /// nada que vigilar (sin pista, en pausa o terminada) y basta con esperar órdenes.
+    fn wait_timeout(&self) -> Option<u64> {
+        let active = self.rig.active();
+        let finished = self.current.is_some()
+            && !self.last_playing
+            && self.queued.is_none()
+            && self.crossfade.is_none()
+            && active.empty();
+        let idle_or_paused = self.current.is_none()
             || finished
-            || (rig.active().is_paused() && !rig.active().empty() && crossfade.is_none());
-        let timeout_ms = if crossfade.is_some() {
+            || (active.is_paused() && !active.empty() && self.crossfade.is_none());
+        if idle_or_paused {
+            return None;
+        }
+        Some(if self.crossfade.is_some() {
             35
-        } else if let Some(slot) = current.as_ref() {
+        } else if let Some(slot) = self.current.as_ref() {
             let rem = (slot.duration - slot.telemetry.elapsed_secs()).max(0.0);
-            if queued.is_some() && rem < f64::from(crossfade_secs) + 1.5 {
+            if self.queued.is_some() && rem < f64::from(self.crossfade_secs) + 1.5 {
                 45
             } else {
                 140
             }
         } else {
             160
-        };
+        })
+    }
 
-        let event = if idle_or_paused {
-            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
-        } else {
-            rx.recv_timeout(Duration::from_millis(timeout_ms))
-        };
-
-        match event {
-            Ok(AudioCmd::Play { request, reply }) => {
-                rig.clear_all();
-                queued = None;
-                crossfade = None;
-                ended_pending = false;
-                match decode_and_wrap(&paths, &request, &dsp) {
-                    Ok((source, mut duration, telemetry)) => {
-                        if duration <= 0.0 {
-                            duration = request.duration;
-                        }
-                        let active = rig.active();
-                        active.set_volume(volume);
-                        active.append(source);
-                        active.play();
-                        last_playing = true;
-                        current = Some(TrackSlot {
-                            id: request.id.clone(),
-                            request: (*request).clone(),
-                            duration,
-                            telemetry,
-                        });
-                        let _ = reply.send(Ok(duration));
-                    }
-                    Err(error) => {
-                        current = None;
-                        last_playing = false;
-                        let _ = app.emit("playback-error", serde_json::json!({ "message": error }));
-                        let _ = reply.send(Err(error));
-                    }
-                }
+    fn handle(&mut self, cmd: AudioCmd) {
+        match cmd {
+            AudioCmd::Play { request, reply } => {
+                let result = self.play(*request);
+                let _ = reply.send(result);
             }
-            Ok(AudioCmd::QueueNext { request, reply }) => {
-                if current.is_none() {
-                    let _ = reply.send(Ok(()));
-                    continue;
-                }
-                if let Some(q) = queued.as_ref() {
-                    if q.slot.id == request.id {
-                        let _ = reply.send(Ok(()));
-                        continue;
-                    }
-                    // Si ya habíamos encadenado otra pista distinta al Player, no se puede sacar sin limpiar;
-                    // reemplazamos sólo si aún no se había anexado físicamente.
-                    if q.appended_gapless {
-                        let _ = reply.send(Ok(()));
-                        continue;
-                    }
-                }
-                match decode_and_wrap(&paths, &request, &dsp) {
-                    Ok((source, mut duration, telemetry)) => {
-                        if duration <= 0.0 {
-                            duration = request.duration;
-                        }
-                        let slot = TrackSlot {
-                            id: request.id.clone(),
-                            request: (*request).clone(),
-                            duration,
-                            telemetry,
-                        };
-                        let use_crossfade = crossfade_secs >= 0.25
-                            && current
-                                .as_ref()
-                                .is_some_and(|c| c.duration > f64::from(crossfade_secs) + 1.5);
-                        if use_crossfade {
-                            rig.inactive().clear();
-                            rig.inactive().set_volume(0.0);
-                            rig.inactive().append(source);
-                            rig.inactive().pause();
-                            queued = Some(QueuedSlot {
-                                slot,
-                                appended_gapless: false,
-                            });
-                        } else {
-                            rig.active().append(source);
-                            queued = Some(QueuedSlot {
-                                slot,
-                                appended_gapless: true,
-                            });
-                        }
-                        let _ = reply.send(Ok(()));
-                    }
-                    Err(error) => {
-                        let _ = reply.send(Err(error));
-                    }
-                }
+            AudioCmd::QueueNext { request, reply } => {
+                let result = self.queue_next(*request);
+                let _ = reply.send(result);
             }
-            Ok(AudioCmd::ClearQueued) => {
-                if let Some(q) = queued.take() {
-                    if !q.appended_gapless {
-                        rig.inactive().clear();
-                    }
-                    // Si ya iba gapless dentro del active player y el usuario reordenó la cola,
-                    // se deja terminar la pista actual sin interrupción brusca; no se pudo sacar de sources queue,
-                    // así que el cambio se aplica cuando Play o Skip ocurra.
-                }
-                crossfade = None;
+            AudioCmd::ClearQueued => self.clear_queued(),
+            AudioCmd::Pause(reply) => {
+                let _ = reply.send(self.pause());
             }
-            Ok(AudioCmd::Pause(reply)) => {
-                if rig.active().empty() && crossfade.is_none() {
-                    let _ = reply.send(Err("No hay una pista sonando.".into()));
-                } else {
-                    rig.players[0].pause();
-                    rig.players[1].pause();
-                    let _ = reply.send(Ok(()));
-                }
+            AudioCmd::Resume(reply) => {
+                let _ = reply.send(self.resume());
             }
-            Ok(AudioCmd::Resume(reply)) => {
-                if rig.active().empty() && crossfade.is_none() {
-                    let _ = reply.send(Err("La pista ha terminado.".into()));
-                } else {
-                    rig.active().play();
-                    if crossfade.is_some() {
-                        rig.inactive().play();
-                    }
-                    let _ = reply.send(Ok(()));
-                }
-            }
-            Ok(AudioCmd::Stop(reply)) => {
-                rig.clear_all();
-                current = None;
-                queued = None;
-                crossfade = None;
-                ended_pending = false;
-                last_playing = false;
+            AudioCmd::Stop(reply) => {
+                self.stop();
                 let _ = reply.send(Ok(()));
             }
-            Ok(AudioCmd::Seek { position, reply }) => {
-                let target = Duration::from_secs_f64(position.max(0.0));
-                if let Some(cf) = crossfade.take() {
-                    rig.players[1 - cf.outgoing_idx].clear();
-                    rig.active_idx = cf.outgoing_idx;
-                    rig.active().set_volume(volume);
-                }
-                match rig.active().try_seek(target) {
-                    Ok(()) => {
-                        ended_pending = false;
-                        last_playing = !rig.active().empty();
-                        let _ = reply.send(Ok(()));
-                    }
-                    Err(error) => {
-                        let _ = reply.send(Err(format!("No se pudo avanzar: {error}")));
-                    }
-                }
+            AudioCmd::Seek { position, reply } => {
+                let _ = reply.send(self.seek(position));
             }
-            Ok(AudioCmd::Volume { value, reply }) => {
-                volume = value.clamp(0.0, 2.0);
-                if crossfade.is_none() {
-                    rig.active().set_volume(volume);
+            AudioCmd::Volume { value, reply } => {
+                self.volume = value.clamp(0.0, 2.0);
+                if self.crossfade.is_none() {
+                    self.rig.active().set_volume(self.volume);
                 }
                 let _ = reply.send(Ok(()));
             }
-            Ok(AudioCmd::ApplySettings { settings, reply }) => {
-                crossfade_secs = settings.crossfade_secs.clamp(0.0, 8.0);
-                let next_dev = settings
-                    .audio_device
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                if next_dev != requested_device {
-                    let prev_slot = current.clone();
-                    let prev_pos = prev_slot
-                        .as_ref()
-                        .map(|s| s.telemetry.elapsed_secs())
-                        .unwrap_or(0.0);
-                    let was_paused = rig.active().is_paused();
-                    match EngineRig::build(next_dev.as_deref()) {
-                        Ok(new_rig) => {
-                            requested_device = next_dev;
-                            rig.clear_all();
-                            rig = new_rig;
-                            queued = None;
-                            crossfade = None;
-                            if let Some(slot) = prev_slot {
-                                if let Ok((source, dur, telemetry)) =
-                                    decode_and_wrap(&paths, &slot.request, &dsp)
-                                {
-                                    let active = rig.active();
-                                    active.set_volume(volume);
-                                    active.append(source);
-                                    if prev_pos > 0.2 {
-                                        let _ = active.try_seek(Duration::from_secs_f64(prev_pos));
-                                    }
-                                    if was_paused {
-                                        active.pause();
-                                    } else {
-                                        active.play();
-                                    }
-                                    current = Some(TrackSlot {
-                                        id: slot.id,
-                                        request: slot.request,
-                                        duration: if dur > 0.0 { dur } else { slot.duration },
-                                        telemetry,
-                                    });
-                                } else {
-                                    current = None;
-                                }
-                            }
-                            let _ = reply.send(Ok(rig.active_device.clone()));
-                        }
-                        Err(error) => {
-                            let _ = reply.send(Err(error));
-                        }
-                    }
-                } else {
-                    let _ = reply.send(Ok(rig.active_device.clone()));
-                }
+            AudioCmd::ApplySettings { settings, reply } => {
+                let _ = reply.send(self.apply_settings(settings));
             }
-            Ok(AudioCmd::Query(reply)) => {
-                // Revisa transiciones antes de construir snapshot para reportar el estado fresco.
-                advance_transitions(
-                    &app,
-                    &mut rig,
-                    &mut current,
-                    &mut queued,
-                    &mut crossfade,
-                    &mut ended_pending,
-                    &mut last_playing,
-                    volume,
-                    crossfade_secs,
+            AudioCmd::Query(reply) => {
+                // Revisa transiciones antes del snapshot para informar del estado fresco.
+                self.tick();
+                let mut snapshot = snapshot_of(
+                    &self.rig,
+                    self.current.as_ref(),
+                    self.queued.as_ref(),
+                    self.volume,
                 );
-                let mut snapshot = snapshot_of(&rig, current.as_ref(), queued.as_ref(), volume);
-                if ended_pending {
+                if self.ended_pending {
                     snapshot.ended = true;
-                    ended_pending = false;
+                    self.ended_pending = false;
                 }
                 let _ = reply.send(snapshot);
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                advance_transitions(
-                    &app,
-                    &mut rig,
-                    &mut current,
-                    &mut queued,
-                    &mut crossfade,
-                    &mut ended_pending,
-                    &mut last_playing,
-                    volume,
-                    crossfade_secs,
-                );
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn advance_transitions(
-    app: &AppHandle,
-    rig: &mut EngineRig,
-    current: &mut Option<TrackSlot>,
-    queued: &mut Option<QueuedSlot>,
-    crossfade: &mut Option<CrossfadeState>,
-    ended_pending: &mut bool,
-    last_playing: &mut bool,
-    volume: f32,
-    crossfade_secs: f32,
-) {
-    // 1. Transición por crossfade activo entre outgoing e incoming
-    if let Some(cf) = crossfade.as_mut() {
-        let out_player = &rig.players[cf.outgoing_idx];
-        let in_player = &rig.players[1 - cf.outgoing_idx];
-        let in_elapsed = cf.incoming.telemetry.elapsed_secs();
-        let total_fade = cf.started_at_remaining.max(0.25);
-        let progress = (in_elapsed / total_fade).clamp(0.0, 1.0) as f32;
-        let angle = progress * std::f32::consts::FRAC_PI_2;
-        out_player.set_volume(angle.cos() * volume);
-        in_player.set_volume(angle.sin() * volume);
+    fn play(&mut self, request: PlaybackRequest) -> Result<f64, String> {
+        self.rig.reset_all();
+        self.queued = None;
+        self.crossfade = None;
+        self.ended_pending = false;
+        match decode_and_wrap(&self.paths, &request, &self.dsp) {
+            Ok((source, mut duration, telemetry)) => {
+                if duration <= 0.0 {
+                    duration = request.duration;
+                }
+                let paused = request.start_paused;
+                let start_at = if request.start_position.is_finite() {
+                    request.start_position.max(0.0)
+                } else {
+                    0.0
+                };
+                let active = self.rig.active();
+                active.set_volume(self.volume);
+                // En pausa antes de anexar: al restaurar la sesión no se oye ni un
+                // instante del principio de la canción antes de saltar a su posición.
+                if paused {
+                    active.pause();
+                }
+                active.append(source);
+                if start_at > 0.2 {
+                    let _ = active.try_seek(Duration::from_secs_f64(start_at));
+                }
+                if !paused {
+                    active.play();
+                }
+                self.last_playing = true;
+                self.current = Some(TrackSlot {
+                    id: request.id.clone(),
+                    request,
+                    duration,
+                    telemetry,
+                });
+                Ok(duration)
+            }
+            Err(error) => {
+                self.current = None;
+                self.last_playing = false;
+                let _ = self
+                    .app
+                    .emit("playback-error", serde_json::json!({ "message": error }));
+                Err(error)
+            }
+        }
+    }
 
-        if progress >= 1.0 || out_player.empty() {
-            out_player.clear();
-            in_player.set_volume(volume);
-            rig.active_idx = 1 - cf.outgoing_idx;
-            let new_slot = cf.incoming.clone();
-            let new_id = new_slot.id.clone();
-            let new_dur = new_slot.duration;
-            *current = Some(new_slot);
-            *crossfade = None;
-            *last_playing = !in_player.empty();
-            let _ = app.emit(
-                "playback-advanced",
-                serde_json::json!({ "track_id": new_id, "duration": new_dur, "mode": "crossfade" }),
+    fn queue_next(&mut self, request: PlaybackRequest) -> Result<(), String> {
+        // Una gapless que ya empezó a sonar pasa a ser la actual antes de tocar la cola.
+        self.tick();
+        let Some(current_duration) = self.current.as_ref().map(|slot| slot.duration) else {
+            return Ok(());
+        };
+        if self.crossfade.is_some() {
+            // Durante un fundido la siguiente ya está sonando; se encola al terminar.
+            return Ok(());
+        }
+        if self
+            .queued
+            .as_ref()
+            .is_some_and(|q| q.slot.id == request.id)
+        {
+            return Ok(());
+        }
+        // Lo que estuviera encolado antes ya no es la siguiente canción.
+        self.retire_queued();
+
+        let (source, mut duration, telemetry) = decode_and_wrap(&self.paths, &request, &self.dsp)?;
+        if duration <= 0.0 {
+            duration = request.duration;
+        }
+        let slot = TrackSlot {
+            id: request.id.clone(),
+            request,
+            duration,
+            telemetry,
+        };
+        let use_crossfade =
+            self.crossfade_secs >= 0.25 && current_duration > f64::from(self.crossfade_secs) + 1.5;
+        if use_crossfade {
+            self.rig.reset_inactive();
+            let incoming = self.rig.inactive();
+            incoming.pause();
+            incoming.set_volume(0.0);
+            incoming.append(source);
+            self.queued = Some(QueuedSlot {
+                slot,
+                gapless_cancel: None,
+            });
+        } else {
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.rig
+                .active()
+                .append(Cancellable::new(source, cancel.clone()));
+            self.queued = Some(QueuedSlot {
+                slot,
+                gapless_cancel: Some(cancel),
+            });
+        }
+        Ok(())
+    }
+
+    /// Retira la pista encolada: la gapless se cancela dentro de la cola de rodio
+    /// y la del crossfade se descarta junto con el `Player` inactivo.
+    fn retire_queued(&mut self) {
+        let Some(queued) = self.queued.take() else {
+            return;
+        };
+        match queued.gapless_cancel.as_ref() {
+            Some(cancel) => {
+                if queued.has_started() {
+                    // Ya suena: cortarla dejaría silencio. Se promociona como actual.
+                    self.last_playing = true;
+                    self.promote(queued.slot, "gapless");
+                } else {
+                    cancel.store(true, Ordering::Release);
+                }
+            }
+            None => self.rig.reset_inactive(),
+        }
+    }
+
+    fn clear_queued(&mut self) {
+        self.tick();
+        self.retire_queued();
+        if let Some(cf) = self.crossfade.take() {
+            self.abort_crossfade(cf);
+        }
+    }
+
+    /// Cancela un fundido en curso y deja sonar la pista saliente a su volumen.
+    fn abort_crossfade(&mut self, cf: CrossfadeState) {
+        self.rig.reset_player(1 - cf.outgoing_idx);
+        self.rig.active_idx = cf.outgoing_idx;
+        self.rig.active().set_volume(self.volume);
+    }
+
+    fn pause(&mut self) -> Result<(), String> {
+        if self.rig.active().empty() && self.crossfade.is_none() {
+            return Err("No hay una pista sonando.".into());
+        }
+        self.rig.players[0].pause();
+        self.rig.players[1].pause();
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Result<(), String> {
+        if self.rig.active().empty() && self.crossfade.is_none() {
+            return Err("La pista ha terminado.".into());
+        }
+        self.rig.active().play();
+        if self.crossfade.is_some() {
+            self.rig.inactive().play();
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        self.rig.reset_all();
+        self.current = None;
+        self.queued = None;
+        self.crossfade = None;
+        self.ended_pending = false;
+        self.last_playing = false;
+    }
+
+    fn seek(&mut self, position: f64) -> Result<(), String> {
+        if let Some(cf) = self.crossfade.take() {
+            self.abort_crossfade(cf);
+        }
+        if self.current.is_none() || self.rig.active().empty() {
+            // rodio guardaría la orden y la aplicaría a la próxima pista que se anexe:
+            // otra canción empezaría a mitad.
+            return Err("La pista ha terminado.".into());
+        }
+        let target = Duration::from_secs_f64(if position.is_finite() {
+            position.max(0.0)
+        } else {
+            0.0
+        });
+        self.rig
+            .active()
+            .try_seek(target)
+            .map_err(|error| format!("No se pudo avanzar: {error}"))?;
+        self.ended_pending = false;
+        self.last_playing = !self.rig.active().empty();
+        Ok(())
+    }
+
+    fn apply_settings(&mut self, settings: AudioSettings) -> Result<Option<String>, String> {
+        self.crossfade_secs = settings.crossfade_secs.clamp(0.0, 8.0);
+        let next_device = clean_device_name(settings.audio_device.as_deref());
+        if next_device == self.requested_device {
+            return Ok(self.rig.active_device.clone());
+        }
+        let new_rig = EngineRig::build(next_device.as_deref())?;
+        self.requested_device = next_device;
+        let paused = self.rig.active().is_paused();
+        self.move_to_rig(new_rig, paused);
+        Ok(self.rig.active_device.clone())
+    }
+
+    /// Cambia de salida conservando la pista actual y su posición.
+    fn move_to_rig(&mut self, new_rig: EngineRig, paused: bool) {
+        let previous = self.current.take();
+        let position = previous
+            .as_ref()
+            .map(|slot| slot.telemetry.elapsed_secs())
+            .unwrap_or(0.0);
+        // La salida anterior se suelta sin `clear`: si se perdió, no volvería nunca.
+        self.rig = new_rig;
+        self.queued = None;
+        self.crossfade = None;
+        self.ended_pending = false;
+        self.last_playing = false;
+        let Some(slot) = previous else {
+            return;
+        };
+        let Ok((source, duration, telemetry)) =
+            decode_and_wrap(&self.paths, &slot.request, &self.dsp)
+        else {
+            return;
+        };
+        let active = self.rig.active();
+        active.set_volume(self.volume);
+        if paused {
+            active.pause();
+        }
+        active.append(source);
+        if position > 0.2 {
+            let _ = active.try_seek(Duration::from_secs_f64(position));
+        }
+        if !paused {
+            active.play();
+        }
+        self.last_playing = true;
+        self.current = Some(TrackSlot {
+            id: slot.id,
+            request: slot.request,
+            duration: if duration > 0.0 {
+                duration
+            } else {
+                slot.duration
+            },
+            telemetry,
+        });
+    }
+
+    /// Si la salida se ha perdido, abre otra (la pedida o la predeterminada) y
+    /// deja la pista en pausa en el mismo punto, como hace un móvil al desconectar
+    /// los auriculares: seguir sonando de golpe por los altavoces sería peor.
+    fn check_device(&mut self) {
+        if !self.rig.is_lost() {
+            return;
+        }
+        if self
+            .last_recovery
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+        {
+            return;
+        }
+        self.last_recovery = Some(Instant::now());
+        let Ok(new_rig) = EngineRig::build_or_default(self.requested_device.as_deref()) else {
+            return;
+        };
+        let was_playing =
+            self.current.is_some() && !self.rig.active().empty() && !self.rig.active().is_paused();
+        let device = new_rig.active_device.clone();
+        self.move_to_rig(new_rig, true);
+        let position = self
+            .current
+            .as_ref()
+            .map(|slot| slot.telemetry.elapsed_secs())
+            .unwrap_or(0.0);
+        self.notify_stopped(position);
+        if was_playing {
+            let name = device.unwrap_or_else(|| "la salida predeterminada".into());
+            let _ = self.app.emit(
+                "playback-error",
+                serde_json::json!({
+                    "message": format!(
+                        "Se desconectó la salida de audio. Davusic ha pausado la música; pulsa play para seguir en «{name}»."
+                    ),
+                }),
             );
         }
-        return;
     }
 
-    // 2. Comprobar si arrancó el gapless anexado o si hay que iniciar el crossfade
-    if let Some(cur) = current.as_ref() {
-        if let Some(q) = queued.as_ref() {
-            if q.appended_gapless {
-                if q.slot.telemetry.started.load(Ordering::Acquire) {
-                    let promoted = queued.take().unwrap().slot;
-                    let new_id = promoted.id.clone();
-                    let new_dur = promoted.duration;
-                    *current = Some(promoted);
-                    *last_playing = true;
-                    let _ = app.emit(
-                        "playback-advanced",
-                        serde_json::json!({ "track_id": new_id, "duration": new_dur, "mode": "gapless" }),
-                    );
+    /// Avisa de que otra pista pasa a ser la actual sin intervención del usuario.
+    fn promote(&mut self, slot: TrackSlot, mode: &str) {
+        let _ = self.app.emit(
+            "playback-advanced",
+            serde_json::json!({ "track_id": slot.id, "duration": slot.duration, "mode": mode }),
+        );
+        let hook = self.hooks.lock().advanced.clone();
+        if let Some(hook) = hook {
+            hook(&slot.request, slot.duration);
+        }
+        self.current = Some(slot);
+    }
+
+    /// Avisa de que la reproducción se ha detenido sola en `position`.
+    fn notify_stopped(&self, position: f64) {
+        let hook = self.hooks.lock().stopped.clone();
+        if let Some(hook) = hook {
+            hook(position);
+        }
+    }
+
+    /// Revisa transiciones: progreso del crossfade, arranque de la gapless o del
+    /// fundido, y fin natural de la pista.
+    fn tick(&mut self) {
+        // 1. Fundido en curso entre la saliente y la entrante.
+        if let Some(cf) = self.crossfade.as_ref() {
+            let out_idx = cf.outgoing_idx;
+            let in_elapsed = cf.incoming.telemetry.elapsed_secs();
+            let total_fade = cf.started_at_remaining.max(0.25);
+            let progress = (in_elapsed / total_fade).clamp(0.0, 1.0) as f32;
+            let angle = progress * std::f32::consts::FRAC_PI_2;
+            let out_player = &self.rig.players[out_idx];
+            let in_player = &self.rig.players[1 - out_idx];
+            out_player.set_volume(angle.cos() * self.volume);
+            in_player.set_volume(angle.sin() * self.volume);
+            if progress >= 1.0 || out_player.empty() {
+                let Some(cf) = self.crossfade.take() else {
+                    return;
+                };
+                self.rig.reset_player(out_idx);
+                self.rig.active_idx = 1 - out_idx;
+                self.rig.active().set_volume(self.volume);
+                self.last_playing = !self.rig.active().empty();
+                self.promote(cf.incoming, "crossfade");
+            }
+            return;
+        }
+
+        // 2. ¿Arrancó la gapless encadenada o toca empezar el fundido?
+        if let (Some(cur), Some(queued)) = (self.current.as_ref(), self.queued.as_ref()) {
+            if queued.gapless_cancel.is_some() {
+                if queued.has_started() {
+                    if let Some(queued) = self.queued.take() {
+                        self.last_playing = true;
+                        self.promote(queued.slot, "gapless");
+                    }
                     return;
                 }
-            } else if crossfade_secs >= 0.25 && !rig.active().is_paused() {
+            } else if self.crossfade_secs >= 0.25 && !self.rig.active().is_paused() {
                 let elapsed = cur.telemetry.elapsed_secs();
                 let remaining = cur.duration - elapsed;
-                if cur.duration > 0.0 && remaining > 0.12 && remaining <= f64::from(crossfade_secs)
+                if cur.duration > 0.0
+                    && remaining > 0.12
+                    && remaining <= f64::from(self.crossfade_secs)
                 {
-                    let incoming = queued.take().unwrap().slot;
-                    let out_idx = rig.active_idx;
-                    let in_player = &rig.players[1 - out_idx];
+                    let Some(queued) = self.queued.take() else {
+                        return;
+                    };
+                    let out_idx = self.rig.active_idx;
+                    let in_player = &self.rig.players[1 - out_idx];
                     in_player.set_volume(0.0);
                     in_player.play();
-                    *crossfade = Some(CrossfadeState {
+                    self.crossfade = Some(CrossfadeState {
                         outgoing_idx: out_idx,
-                        incoming,
+                        incoming: queued.slot,
                         started_at_remaining: remaining.max(0.25),
                     });
                     return;
                 }
             }
         }
-    }
 
-    // 3. Fin natural sin siguiente pista (o con crossfade desactivado tras último track)
-    if let Some(cur) = current.as_ref() {
-        let empty = rig.active().empty();
-        let playing = !empty && !rig.active().is_paused();
-        if empty && *last_playing {
-            *ended_pending = true;
-            *last_playing = false;
-            let _ = app.emit(
-                "playback-ended",
-                serde_json::json!({ "track_id": cur.id, "duration": cur.duration }),
-            );
-        } else if playing {
-            *last_playing = true;
+        // 3. Fin natural sin siguiente pista.
+        if let Some(cur) = self.current.as_ref() {
+            let empty = self.rig.active().empty();
+            let playing = !empty && !self.rig.active().is_paused();
+            if empty && self.last_playing {
+                self.ended_pending = true;
+                self.last_playing = false;
+                let duration = cur.duration;
+                let _ = self.app.emit(
+                    "playback-ended",
+                    serde_json::json!({ "track_id": cur.id, "duration": duration }),
+                );
+                self.notify_stopped(duration);
+            } else if playing {
+                self.last_playing = true;
+            }
         }
     }
 }
@@ -1083,34 +1497,6 @@ fn snapshot_of(
         error: None,
         next_queued: queued.map(|q| q.slot.id.clone()),
         active_device: rig.active_device.clone(),
-    }
-}
-
-fn drain_no_device(rx: Receiver<AudioCmd>) {
-    while let Ok(cmd) = rx.recv() {
-        match cmd {
-            AudioCmd::Play { reply, .. } => {
-                let _ = reply.send(Err("No hay salida de audio disponible.".into()));
-            }
-            AudioCmd::QueueNext { reply, .. }
-            | AudioCmd::Pause(reply)
-            | AudioCmd::Resume(reply)
-            | AudioCmd::Stop(reply)
-            | AudioCmd::Seek { reply, .. }
-            | AudioCmd::Volume { reply, .. } => {
-                let _ = reply.send(Err("No hay salida de audio disponible.".into()));
-            }
-            AudioCmd::ApplySettings { reply, .. } => {
-                let _ = reply.send(Err("No hay salida de audio disponible.".into()));
-            }
-            AudioCmd::Query(reply) => {
-                let _ = reply.send(PlayerSnapshot {
-                    error: Some("No hay salida de audio disponible.".into()),
-                    ..Default::default()
-                });
-            }
-            AudioCmd::ClearQueued => {}
-        }
     }
 }
 
@@ -1222,5 +1608,65 @@ mod tests {
         let active = peaking_biquad(48000.0, 910.0, 1.1, 6.0);
         assert!(active.active);
         assert!(active.b0 > 1.0);
+    }
+
+    fn mono(value: f32, samples: usize) -> rodio::buffer::SamplesBuffer {
+        rodio::buffer::SamplesBuffer::new(
+            ChannelCount::new(1).unwrap(),
+            SampleRate::new(1_000).unwrap(),
+            vec![value; samples],
+        )
+    }
+
+    fn count_close(samples: &[f32], value: f32) -> usize {
+        samples
+            .iter()
+            .filter(|s| (**s - value).abs() < 1e-6)
+            .count()
+    }
+
+    #[test]
+    fn cancelled_source_reports_exhaustion() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut source = Cancellable::new(mono(0.5, 8), flag.clone());
+        assert_eq!(source.next(), Some(0.5));
+        assert!(!source.is_exhausted());
+        flag.store(true, Ordering::Release);
+        assert_eq!(source.next(), None);
+        assert!(source.is_exhausted());
+        assert_eq!(source.size_hint(), (0, Some(0)));
+    }
+
+    #[test]
+    fn cancelled_gapless_track_is_skipped_by_the_player_queue() {
+        // Gapless: la actual, la siguiente encadenada detrás y otra más.
+        let (player, mut output) = Player::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        player.append(mono(0.25, 40));
+        player.append(Cancellable::new(mono(0.5, 40), cancel.clone()));
+        player.append(mono(0.75, 40));
+        // El usuario reordena la cola mientras suena la primera.
+        assert_eq!(
+            count_close(&output.by_ref().take(10).collect::<Vec<_>>(), 0.25),
+            10
+        );
+        cancel.store(true, Ordering::Release);
+        let heard: Vec<f32> = output.by_ref().take(400).collect();
+        assert_eq!(count_close(&heard, 0.5), 0, "sonó la pista retirada");
+        assert_eq!(count_close(&heard, 0.25), 30);
+        assert_eq!(count_close(&heard, 0.75), 40);
+        drop(player);
+    }
+
+    #[test]
+    fn uncancelled_gapless_track_plays_seamlessly() {
+        let (player, mut output) = Player::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        player.append(mono(0.25, 20));
+        player.append(Cancellable::new(mono(0.5, 20), cancel));
+        let heard: Vec<f32> = output.by_ref().take(40).collect();
+        assert_eq!(count_close(&heard[..20], 0.25), 20);
+        assert_eq!(count_close(&heard[20..], 0.5), 20);
+        drop(player);
     }
 }

@@ -88,6 +88,7 @@ pub fn hex(rgb: (u8, u8, u8)) -> String {
 }
 
 fn hsl_hex(h: f64, s: f64, l: f64) -> String {
+    let h = h.rem_euclid(360.0);
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
     let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
     let m = l - c / 2.0;
@@ -104,10 +105,12 @@ fn hsl_hex(h: f64, s: f64, l: f64) -> String {
     } else {
         (c, 0.0, x)
     };
+    // Antes se sumaba 0,5 *antes* de escalar a 0-255: todos los fondos de los
+    // temas de wallpaper salían gris medio y todos los textos blanco puro.
     hex((
-        ((r + m + 0.5) * 255.0).round() as u8,
-        ((g + m + 0.5) * 255.0).round() as u8,
-        ((b + m + 0.5) * 255.0).round() as u8,
+        ((r + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((g + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((b + m).clamp(0.0, 1.0) * 255.0).round() as u8,
     ))
 }
 
@@ -121,7 +124,7 @@ fn clusters(image: &DynamicImage) -> Vec<Cluster> {
     if w == 0 || h == 0 {
         return Vec::new();
     }
-    // 32×32 es suficiente para estimar la paleta y evita recorrer imágenes enormes.
+    // 48×48 basta para estimar la paleta y evita recorrer imágenes enormes.
     let small = image.resize(48, 48, image::imageops::FilterType::Triangle);
     let mut buckets: Vec<(f64, f64, f64, f64)> = vec![(0.0, 0.0, 0.0, 0.0); 24 * 4 * 4];
     let mut total = 0.0;
@@ -301,5 +304,66 @@ pub fn save_jpeg_thumb_ref(
         }
     } else {
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgb, RgbImage};
+
+    fn luminance(hex: &str) -> f64 {
+        let n = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap();
+        let (r, g, b) = ((n >> 16) & 255, (n >> 8) & 255, n & 255);
+        (0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b)) / 255.0
+    }
+
+    #[test]
+    fn hsl_conversion_matches_reference_colors() {
+        assert_eq!(hsl_hex(0.0, 0.0, 0.0), "#000000");
+        assert_eq!(hsl_hex(0.0, 0.0, 1.0), "#ffffff");
+        assert_eq!(hsl_hex(0.0, 1.0, 0.5), "#ff0000");
+        assert_eq!(hsl_hex(120.0, 1.0, 0.25), "#008000");
+        assert_eq!(hsl_hex(240.0, 1.0, 0.5), "#0000ff");
+        assert_eq!(hsl_hex(360.0 + 120.0, 1.0, 0.25), "#008000");
+    }
+
+    #[test]
+    fn wallpaper_palette_keeps_dark_backgrounds_and_readable_text() {
+        let mut image = RgbImage::new(96, 64);
+        for (x, _, pixel) in image.enumerate_pixels_mut() {
+            *pixel = if x < 48 {
+                Rgb([40, 90, 200])
+            } else {
+                Rgb([220, 120, 40])
+            };
+        }
+        let palette = wallpaper_palette(&DynamicImage::ImageRgb8(image));
+        for bg in [&palette.bg, &palette.bg_deep, &palette.bg_elev] {
+            assert!(luminance(bg) < 0.12, "fondo demasiado claro: {bg}");
+        }
+        assert!(
+            luminance(&palette.text) > 0.8,
+            "texto poco legible: {}",
+            palette.text
+        );
+        assert!(luminance(&palette.muted) > luminance(&palette.faint));
+        assert!(luminance(&palette.faint) > luminance(&palette.bg_elev));
+        assert_ne!(
+            palette.text, "#ffffff",
+            "el texto hereda el tono del wallpaper"
+        );
+    }
+
+    #[test]
+    fn grey_cover_falls_back_to_a_coloured_accent() {
+        let image = DynamicImage::ImageRgb8(RgbImage::from_pixel(32, 32, Rgb([128, 128, 128])));
+        let (accent, accent2) = cover_colors(&image);
+        assert_ne!(accent, "#ffffff");
+        assert_ne!(accent2, "#ffffff");
+        assert!(
+            luminance(&accent) < 0.95 && luminance(&accent) > 0.25,
+            "{accent}"
+        );
     }
 }

@@ -24,6 +24,9 @@ pub struct Paths {
     pub catalog_playlists: PathBuf,
     pub catalog_fonts: PathBuf,
     pub session_file: PathBuf,
+    /// Copia en disco de lo que la interfaz guarda en `localStorage` (Me gusta,
+    /// historial, preferencias, perfil…) por si el WebView pierde sus datos.
+    pub user_state: PathBuf,
 }
 
 #[cfg_attr(target_os = "android", allow(dead_code))]
@@ -133,6 +136,7 @@ impl Paths {
             catalog_playlists: config_dir.join("playlists.json"),
             catalog_fonts: config_dir.join("fonts.json"),
             session_file: config_dir.join("session.json"),
+            user_state: config_dir.join("user-state.json"),
             covers: cache_dir.join("covers"),
             themes: cache_dir.join("themes"),
             tools: data_dir.join("bin"),
@@ -190,7 +194,10 @@ impl Paths {
     }
 
     pub fn cover_url(&self, file: &str) -> String {
-        format!("{}/{file}", crate::platform::custom_protocol_origin("cover"))
+        format!(
+            "{}/{file}",
+            crate::platform::custom_protocol_origin("cover")
+        )
     }
 
     pub fn wallpaper_url(&self, file: &str) -> String {

@@ -274,6 +274,8 @@ fn flat_search_with_bin(
         ])
         .arg(count.to_string())
         .arg("--dump-single-json")
+        // `--` impide que un enlace manipulado que empiece por `-` se lea como opción.
+        .arg("--")
         .arg(target)
         .output()
         .map_err(|error| format!("No se pudo ejecutar yt-dlp: {error}"))?;
@@ -815,6 +817,7 @@ fn fetch_flat_playlist_with_bin(
             "--retries",
             "1",
             "--dump-single-json",
+            "--",
         ])
         .arg(url)
         .output()
@@ -952,7 +955,7 @@ pub fn download_one(
     if let Some(ffmpeg) = ffmpeg {
         command.arg("--ffmpeg-location").arg(ffmpeg);
     }
-    command.arg(&request.url);
+    command.arg("--").arg(&request.url);
     let output = command
         .output()
         .map_err(|error| format!("No se pudo ejecutar yt-dlp: {error}"))?;
@@ -1359,6 +1362,7 @@ fn fetch_audio_with_bin(
             "-o",
         ])
         .arg(&template)
+        .arg("--")
         .arg(url)
         .output()
         .map_err(|error| format!("No se pudo preparar el audio: {error}"))?;

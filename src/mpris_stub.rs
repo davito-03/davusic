@@ -25,7 +25,11 @@ impl MprisHandle {
 
     pub fn set_playing(&self, _playing: bool) {}
 
-    pub fn set_position(&self, _seconds: f64) {}
+    pub fn sync(&self, _playing: bool, _seconds: f64) {}
+
+    pub fn seeked(&self, _seconds: f64) {}
+
+    pub fn set_modes(&self, _repeat: &str, _shuffle: bool) {}
 
     pub fn set_volume(&self, _value: f64) {}
 

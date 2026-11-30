@@ -8,7 +8,7 @@
 
 Davusic está hecho con **Tauri 2 + Rust** y un frontend estático sin bundler. No hay anuncios, telemetría ni servidor propio. La cuenta de Spotify es opcional y **solo se usa para leer metadatos**: Davusic no reproduce el catálogo de Spotify ni elude DRM.
 
-> Estado: **0.1.6**. Corrige el cierre de la app en Android al buscar (TLS), guarda la configuración y la caché de streaming en las carpetas privadas de la app en móvil, arregla las carátulas locales en Windows y estrena la **versión para iPhone/iPad** (`.ipa` sin firmar, lista para KravaSigner, Sideloadly o AltStore). Pensada para Niri/DMS en CachyOS, funciona en cualquier escritorio Linux moderno con Wayland o X11, Windows 10/11, Android 8.0+ (arm64 firmado) e iOS 14+.
+> Estado: **0.1.7**. Estrena las **actualizaciones con un botón** desde las releases de GitHub, el **temporizador de apagado**, la cola editable (quitar y vaciar), editar playlists y quitar canciones con «Deshacer», la **copia de seguridad** completa, la exportación **M3U8** y un MPRIS completo. Corrige la «pista fantasma» del gapless, los temas de wallpaper grises, letras equivocadas en títulos no latinos, enlaces rotos en Windows y el reescaneo completo de cada arranque en Windows. Pensada para Niri/DMS en CachyOS, funciona en cualquier escritorio Linux moderno con Wayland o X11, Windows 10/11, Android 8.0+ (arm64 firmado) e iOS 14+.
 
 ---
 
@@ -38,8 +38,14 @@ Davusic está hecho con **Tauri 2 + Rust** y un frontend estático sin bundler. 
 - **Me gusta y playlists**: crea o fusiona playlists importadas, evita duplicados y lleva las listas tipo *Liked Songs* a **Biblioteca → Me gusta**.
 - **Restablecimiento de fábrica**: borra biblioteca indexada, playlists, likes, historial, señales del algoritmo, preferencias, sesión de Spotify y cachés en un solo paso, conservando tus archivos de música y `yt-dlp`.
 - **Temas y personalización**: Nocturno, Neón/Cyberpunk, Matrix, Ember y Claro; seis acentos; animaciones reducibles; fuentes del sistema o TTF/OTF/WOFF propios; perfil y portadas locales.
-- **Sesión**: guarda cola, pista y posición al cerrar, y las restaura en pausa al abrir.
-- **MPRIS en Linux**: controles multimedia, metadatos, carátula, volumen y búsqueda de posición. En Windows se usa el reproductor nativo sin MPRIS.
+- **Sesión**: guarda cola, pista y posición al cerrar, y las restaura en pausa al abrir (sin que se oiga un instante del principio).
+- **Cola editable**: quita canciones con la ✕ o la tecla `Supr`, vacía todo lo que viene después o reordénalas arrastrando. Si la siguiente ya estaba encadenada para el gapless, el motor la retira también.
+- **Playlists**: renombra y cambia la descripción, quita canciones desde su menú (con «Deshacer») y expórtalas a **M3U8** para VLC, mpv, foobar2000 o Strawberry.
+- **Temporizador de apagado**: botón de la luna en la barra (o en el inmersivo): 15–90 minutos con fundido final, o «al terminar esta canción».
+- **Actualizaciones con un botón**: Davusic consulta las releases de GitHub y se actualiza solo (descarga, verificación de firma, instalación y reinicio). Ver [Actualizaciones](#actualizaciones).
+- **Copia de seguridad**: Ajustes → **Copia de seguridad** guarda en un JSON playlists, catálogo, Me gusta, historial, preferencias, perfil, fuentes y ajustes de audio, y lo restaura en otro equipo. Además, los Me gusta, el historial y las preferencias se copian a disco por si el WebView pierde sus datos.
+- **Salida de audio robusta**: si se desconectan los auriculares o el DAC, Davusic pausa y cambia a la salida predeterminada; si no hay audio al arrancar, lo reintenta al pulsar play.
+- **MPRIS en Linux**: controles multimedia, metadatos (también en los cambios gapless y crossfade), carátula, volumen, posición en vivo, saltos absolutos y relativos (`playerctl position 10+`), repetición y aleatorio. En Windows se usa el reproductor nativo sin MPRIS.
 - **Multiplataforma**: mismo código Tauri para Linux, Windows, Android (arm64 release firmado) e iOS (IPA sin firmar para firmar al instalar).
 
 ## Requisitos
@@ -90,6 +96,7 @@ Pruebas:
 ```bash
 cargo test
 node --check frontend/app.js
+./scripts/test-frontend.sh   # interfaz en Chrome/Chromium/Brave sin ventana
 ```
 
 Instrucciones detalladas para Linux, Windows y Android: [BUILDING.md](BUILDING.md).
@@ -141,7 +148,10 @@ Descarga `davusic-ios-unsigned.ipa` desde Releases. La IPA **no está firmada**:
 - **Buscar y reproducir**: `Ctrl + K` abre la búsqueda; los resultados de YouTube se pueden reproducir directamente.
 - **Importar**: `Ctrl + I`. Para Spotify, Exportify, YouTube Music, ZIP/CSV o listas de texto.
 - **Exportar**: Ajustes → **Exportify** para descargar un ZIP con todas tus playlists, o el icono de descarga en una playlist concreta para un CSV.
-- **Cola y panel**: `Q` abre la cola; `L` abre la letra; `I` abre el reproductor inmersivo.
+- **Cola y panel**: `Q` abre la cola; `L` abre la letra; `I` abre el reproductor inmersivo. En la cola, `Supr` quita la canción enfocada.
+- **Temporizador**: el botón de la luna de la barra inferior pausa la música pasado un rato o al terminar la canción.
+- **Actualizar**: Ajustes → **Actualizaciones** → **Actualizar ahora** cuando haya una versión nueva (Davusic también avisa al abrirse).
+- **Copia de seguridad**: Ajustes → **Copia de seguridad** → **Exportar** / **Restaurar**.
 - **Ajustes**: `Ctrl + ,`; **Atajos**: `?`.
 - **Empezar de cero**: Ajustes → **Zona de peligro** → **Restablecer todo**.
 
@@ -167,6 +177,26 @@ Después elige las playlists y pulsa **Guardar referencias**. Las coincidencias 
 - **Formato**: los CSV incluyen `Track Name`, `Artist Name(s)`, `Album Name`, `Duration (ms)`, `Track URI` y `Playlist Name`. Se pueden volver a importar en Davusic o abrir en cualquier hoja de cálculo.
 
 No se envía tu biblioteca a Spotify ni a Exportify. La exportación se escribe en la ubicación que elijas con el diálogo nativo.
+
+## Actualizaciones
+
+Ajustes → **Actualizaciones** muestra la versión instalada y busca la última release publicada en [GitHub](https://github.com/davito-03/davusic/releases). Al abrir Davusic se comprueba como mucho una vez al día (se puede desactivar); si hay versión nueva aparece un aviso con el botón **Actualizar ahora**.
+
+- **Linux y Windows**: con un clic se descarga el paquete que corresponde a cómo instalaste Davusic (binario de `scripts/install.sh`, AppImage, `.deb`, instalador NSIS o MSI), se comprueba su **firma minisign** contra la clave pública incluida en la app, se instala y Davusic se reinicia con la sesión guardada. Con `.deb` el sistema pide la contraseña (`pkexec`). Un paquete con la firma alterada se rechaza sin tocar nada.
+- **Android**: el botón descarga la APK nueva de la release; Android pide confirmar la instalación.
+- **iOS**: abre la release para descargar la IPA y volver a firmarla.
+
+Mientras una release no traiga paquetes firmados (`latest.json`), el botón abre la descarga adecuada de esa release en el navegador.
+
+### Firmar las releases (mantenimiento)
+
+La instalación automática necesita una clave de firma. Se configura una vez:
+
+1. Genera la clave: `cargo tauri signer generate -w ~/.tauri/davusic-updater.key` (guarda la contraseña y haz copia del archivo: sin él no se pueden firmar más actualizaciones).
+2. Copia la clave **pública** (`~/.tauri/davusic-updater.key.pub`) en `plugins.updater.pubkey` de `tauri.conf.json`.
+3. Añade en GitHub → *Settings → Secrets and variables → Actions* los secretos `TAURI_SIGNING_PRIVATE_KEY` (contenido de la clave privada) y `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+
+A partir del siguiente tag `v*`, `.github/workflows/build.yml` firma el binario suelto, el AppImage, el `.deb` y los instaladores de Windows, y `scripts/updater-manifest.py` publica `latest.json` en la release. Las versiones anteriores a la 0.1.7 no traen el actualizador: esa primera actualización se instala a mano.
 
 ## Restablecer de fábrica
 
@@ -231,10 +261,10 @@ El catálogo de streaming y las playlists de usuario se guardan en `streams.json
 | Carátulas, temas y demo | `~/.cache/davusic/` | `%LOCALAPPDATA%\davusic\` |
 | Caché de streaming y letras | `~/.cache/davusic/streams/`, `lyrics/` | `%LOCALAPPDATA%\davusic\streams\`, `lyrics\` |
 | `yt-dlp` instalado por Davusic | `~/.local/share/davusic/bin/yt-dlp` | `%LOCALAPPDATA%\davusic\bin\yt-dlp.exe` |
-| Preferencias, likes, recientes, señales y perfil | `localStorage` del WebView | `localStorage` del WebView |
+| Preferencias, likes, recientes, señales y perfil | `localStorage` del WebView y copia en `~/.config/davusic/user-state.json` | `localStorage` del WebView y copia en `%APPDATA%\davusic\user-state.json` |
 | Datos del WebView | `~/.local/share/io.github.davo.davusic/` | `%LOCALAPPDATA%\io.github.davo.davusic\` |
 
-No hay telemetría. Las búsquedas y la reproducción en streaming contactan con YouTube; las letras con LRCLIB; las carátulas con los CDN de Spotify/YouTube. La API de Spotify solo se usa si conectas tu cuenta. Davusic nunca lee cookies ni tokens de otras aplicaciones.
+No hay telemetría. Las búsquedas y la reproducción en streaming contactan con YouTube; las letras con LRCLIB; las carátulas con los CDN de Spotify/YouTube. La API de Spotify solo se usa si conectas tu cuenta. La búsqueda de actualizaciones consulta las releases públicas de GitHub como mucho una vez al día (Ajustes → Actualizaciones → «Buscar al abrir Davusic»), sin enviar nada de tu biblioteca. Davusic nunca lee cookies ni tokens de otras aplicaciones.
 
 La primera vez, Davusic copia la configuración de instalaciones anteriores si existe y migra las claves antiguas de `localStorage` a las claves nuevas. El **restablecimiento de fábrica** elimina también esas rutas heredadas (`auralis`) a propósito; una instalación normal no borra tus datos originales.
 
@@ -249,11 +279,11 @@ El repositorio oficial es [davito-03/davusic](https://github.com/davito-03/davus
 
 ```bash
 git push origin main
-git tag v0.1.6
-git push origin v0.1.6
+git tag v0.1.7
+git push origin v0.1.7
 ```
 
-La release incluye `.deb`, `.AppImage`, instaladores NSIS/MSI, `davusic-android.apk` y `davusic-ios-unsigned.ipa`. Las compilaciones de Windows, Android e iOS se realizan en GitHub Actions, no en local.
+La release incluye `.deb`, `.AppImage`, el binario Linux suelto `davusic-linux-x86_64`, instaladores NSIS/MSI, `davusic-android.apk` y `davusic-ios-unsigned.ipa`; con la firma configurada, también sus `.sig` y el `latest.json` del actualizador. Las compilaciones de Windows, Android e iOS se realizan en GitHub Actions, no en local.
 
 ## Atajos
 
@@ -270,6 +300,7 @@ La release incluye `.deb`, `.AppImage`, instaladores NSIS/MSI, `davusic-android.
 | `Ctrl + I` | Importar |
 | `Ctrl + R` | Reescanear la biblioteca local |
 | `Q` / `L` / `I` | Cola / letra / reproductor inmersivo |
+| `Supr` | Quitar de la cola la canción enfocada |
 | `M` / `S` / `R` | Silenciar / aleatorio / repetición |
 | `?` | Ver todos los atajos |
 
@@ -287,7 +318,8 @@ Davusic desacopla el frontend estático de los subsistemas nativos mediante coma
 src/
   main.rs            Entrada de escritorio; llama a davusic_lib::run()
   lib.rs             Comandos Tauri, protocolos, eventos y arranque compartido
-  audio.rs           Motor nativo y demo embebida
+  audio.rs           Motor nativo (gapless, crossfade, EQ, recuperación de salida) y demo embebida
+  backup.rs          Copia de seguridad: formato, validación y restauración
   library.rs         Escaneo, carátulas e IDs de la biblioteca
   theme.rs           Temas fijos y utilidades de imagen
   palette.rs         Extracción de paletas
@@ -295,11 +327,12 @@ src/
   playlist_import.rs Parser de ZIP/CSV/JSON/M3U y exportador compatible con Exportify
   spotify.rs         OAuth PKCE, playlists y Me gusta
   youtube.rs         yt-dlp (escritorio), cliente InnerTube, extractor MP4→M4A y caché
+  updates.rs         Actualizaciones desde GitHub (actualizador firmado y descarga manual)
   lyrics.rs          LRCLIB
   mpris.rs           Integración MPRIS (Linux)
   mpris_stub.rs      Integración MPRIS no-op para otras plataformas
   dialogs.rs         Diálogos nativos de archivos (stub en Android e iOS)
-  platform.rs        Abrir enlaces (plugin nativo en móvil), revelar carpetas y detección de SO
+  platform.rs        Abrir enlaces (plugin opener en móvil y Windows), revelar carpetas y detección de SO
   net.rs             Cliente HTTP con rustls/ring (raíces de Mozilla incluidas en Android)
 frontend/
   index.html         Shell de la interfaz
@@ -313,10 +346,15 @@ scripts/
   make-icon.sh       Generación del icono
   make-art.py        Portadas de demostración
   make-audio.py      Audio de demostración
+  test-frontend.sh   Pruebas de la interfaz en un navegador sin ventana
+  updater-manifest.py latest.json del actualizador a partir de los paquetes firmados
+tests/e2e/
+  frontend.mjs       Pruebas de extremo a extremo de la interfaz (CDP, sin dependencias)
+  serve.py           Servidor estático con peticiones Range para esas pruebas
 gen/android/         Proyecto Android generado y versionado
 Info.ios.plist       Claves extra de iOS (audio en segundo plano); gen/apple se genera en la CI
 .github/
-  workflows/ci.yml   Tests, sintaxis JS y build Linux
+  workflows/ci.yml   Tests, sintaxis JS, pruebas de la interfaz y build Linux
   workflows/build.yml Compilaciones Linux/Windows/Android/iOS y release
 ```
 
@@ -328,11 +366,12 @@ Info.ios.plist       Claves extra de iOS (audio en segundo plano); gen/apple se 
 - La importación de Spotify no se ha podido probar de extremo a extremo sin un Client ID y una cuenta autorizada.
 - Exportify es un servicio externo: su disponibilidad y su flujo de inicio de sesión dependen de su proyecto, no de Davusic.
 - El restablecimiento de fábrica no borra archivos de música personales, descargas de `~/Music/Davusic/` ni `yt-dlp`; es deliberado para evitar pérdidas irreversibles.
-- La interfaz se prueba manualmente; no hay suite de tests de UI.
+- Las pruebas de la interfaz (`./scripts/test-frontend.sh`) usan el modo navegador con la demo; el motor nativo, MPRIS y el actualizador se prueban con tests de Rust.
 - En Android e iOS no hay MPRIS ni escaneo automático de carpetas del sistema (los archivos locales se añaden desde el selector del sistema y las listas/streams mediante streaming integrado).
 - En Android la música sigue sonando con la app en segundo plano, pero el sistema puede pausarla o cerrarla si necesita memoria: aún no hay servicio en primer plano ni notificación multimedia.
 - La IPA de iOS se publica sin firmar; hay que firmarla al instalar. El inicio de sesión de Spotify en iOS puede fallar si el sistema suspende la app mientras está abierto el navegador.
-- Los instaladores de Windows no están firmados con un certificado comercial (`davusic-android.apk` sí está firmado con keystore de distribución).
+- Los instaladores de Windows no están firmados con un certificado comercial (`davusic-android.apk` sí está firmado con keystore de distribución). Las actualizaciones automáticas se verifican con su propia firma minisign.
+- Android e iOS no pueden reemplazarse a sí mismos: la actualización descarga la APK (o abre la release de la IPA) y el sistema pide confirmar.
 
 ## Auditoría
 
