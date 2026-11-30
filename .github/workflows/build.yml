@@ -40,10 +40,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      # Con reintentos: la descarga de releases de GitHub falla a veces y antes
+      # tumbaba la compilación entera (llegaba una página de error, no el .tgz).
       - name: Instalar Tauri CLI
         run: |
-          curl -sSL "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v${TAURI_CLI_VERSION}/cargo-tauri-x86_64-unknown-linux-gnu.tgz" \
-            | tar -xz -C "$HOME/.cargo/bin"
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$RUNNER_TEMP/cargo-tauri.tgz" \
+            "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v${TAURI_CLI_VERSION}/cargo-tauri-x86_64-unknown-linux-gnu.tgz"
+          tar -xzf "$RUNNER_TEMP/cargo-tauri.tgz" -C "$HOME/.cargo/bin"
 
       - name: Tests
         run: cargo test
@@ -96,7 +99,7 @@ jobs:
         shell: pwsh
         run: |
           $url = "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v$env:TAURI_CLI_VERSION/cargo-tauri-x86_64-pc-windows-msvc.zip"
-          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\cargo-tauri.zip"
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\cargo-tauri.zip" -MaximumRetryCount 5 -RetryIntervalSec 5
           Expand-Archive "$env:RUNNER_TEMP\cargo-tauri.zip" -DestinationPath "$env:USERPROFILE\.cargo\bin" -Force
           "$env:USERPROFILE\.cargo\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
@@ -165,10 +168,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # Con reintentos: la descarga de releases de GitHub falla a veces y antes
+      # tumbaba la compilación entera (llegaba una página de error, no el .tgz).
       - name: Instalar Tauri CLI
         run: |
-          curl -sSL "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v${TAURI_CLI_VERSION}/cargo-tauri-x86_64-unknown-linux-gnu.tgz" \
-            | tar -xz -C "$HOME/.cargo/bin"
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$RUNNER_TEMP/cargo-tauri.tgz" \
+            "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v${TAURI_CLI_VERSION}/cargo-tauri-x86_64-unknown-linux-gnu.tgz"
+          tar -xzf "$RUNNER_TEMP/cargo-tauri.tgz" -C "$HOME/.cargo/bin"
 
       - name: Preparar firma de Android
         env:
@@ -244,7 +250,7 @@ jobs:
 
       - name: Instalar Tauri CLI y XcodeGen
         run: |
-          curl -sSL -o "$RUNNER_TEMP/cargo-tauri.zip" \
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$RUNNER_TEMP/cargo-tauri.zip" \
             "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v${TAURI_CLI_VERSION}/cargo-tauri-aarch64-apple-darwin.zip"
           mkdir -p "$RUNNER_TEMP/cargo-tauri" "$HOME/.cargo/bin"
           unzip -o "$RUNNER_TEMP/cargo-tauri.zip" -d "$RUNNER_TEMP/cargo-tauri"
