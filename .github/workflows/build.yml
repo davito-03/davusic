@@ -307,7 +307,13 @@ jobs:
       - name: Manifiesto del actualizador
         run: |
           if find dist -name '*.sig' | grep -q .; then
-            git log -1 --format=%B > release-notes.txt
+            # Las novedades salen del tag anotado; actions/checkout lo deja como
+            # ligero, así que se vuelve a traer. Sin anotación, el último commit.
+            git fetch --force --depth=1 origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+            git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > release-notes.txt
+            if [ -z "$(tr -d '[:space:]' < release-notes.txt)" ]; then
+              git log -1 --format=%B > release-notes.txt
+            fi
             python3 scripts/updater-manifest.py --dist dist --repo "$GITHUB_REPOSITORY" \
               --tag "$GITHUB_REF_NAME" --notes-file release-notes.txt --out dist/latest.json
           else
