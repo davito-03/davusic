@@ -31,10 +31,23 @@ work="$(mktemp -d "$base/davusic-e2e.XXXXXX")"
 server_pid=""
 browser_pid=""
 cleanup() {
-  [ -n "$browser_pid" ] && kill "$browser_pid" 2>/dev/null || true
-  [ -n "$server_pid" ] && kill "$server_pid" 2>/dev/null || true
-  wait 2>/dev/null || true
-  rm -rf "$work"
+  local status=$?
+  set +e
+  [ -n "$browser_pid" ] && kill "$browser_pid" 2>/dev/null
+  [ -n "$server_pid" ] && kill "$server_pid" 2>/dev/null
+  # Chrome tarda un momento en cerrar sus procesos y sigue escribiendo en el
+  # perfil: se espera a que salga y se reintenta el borrado. La limpieza nunca
+  # cambia el resultado de las pruebas.
+  for _ in $(seq 1 50); do
+    { [ -n "$browser_pid" ] && kill -0 "$browser_pid" 2>/dev/null; } || break
+    sleep 0.1
+  done
+  wait 2>/dev/null
+  for _ in 1 2 3 4 5 6; do
+    rm -rf "$work" 2>/dev/null && break
+    sleep 0.5
+  done
+  exit "$status"
 }
 trap cleanup EXIT
 
