@@ -2,11 +2,12 @@
 // no son Send). Windows usa `smtc.rs`, iOS `now_playing.rs` y el resto `media_stub.rs`.
 use std::future;
 use std::hash::{Hash, Hasher};
+use std::path::Path;
 use std::rc::Rc;
 
 use async_std::channel::{unbounded, Receiver, Sender};
 use mpris_server::{LoopStatus, Metadata, PlaybackStatus, Player, Time, TrackId};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::audio::AudioHandle;
 
@@ -54,6 +55,22 @@ impl MediaControls {
                     let player = match Player::builder("io.github.davo.davusic")
                         .identity("Davusic")
                         .desktop_entry("davusic")
+                        .can_raise(true)
+                        .supported_uri_schemes(["file"])
+                        .supported_mime_types([
+                            "audio/mpeg",
+                            "audio/flac",
+                            "audio/ogg",
+                            "audio/opus",
+                            "audio/mp4",
+                            "audio/x-m4a",
+                            "audio/aac",
+                            "audio/wav",
+                            "audio/x-wav",
+                            "audio/x-aiff",
+                            "audio/x-wavpack",
+                            "audio/x-ape",
+                        ])
                         .can_play(true)
                         .can_pause(true)
                         .can_go_next(true)
@@ -67,6 +84,27 @@ impl MediaControls {
                         Err(_) => return,
                     };
 
+                    {
+                        // Pulsar el reproductor en la barra del escritorio trae Davusic al frente.
+                        let app = app.clone();
+                        player.connect_raise(move |_| {
+                            if let Some(window) = app.get_webview_window("main") {
+                                let _ = window.unminimize();
+                                let _ = window.show();
+                                let _ = window.set_focus();
+                            }
+                        });
+                    }
+                    {
+                        // `playerctl open file:///…` suena como «Abrir con Davusic».
+                        let app = app.clone();
+                        player.connect_open_uri(move |_, uri: &str| {
+                            let opened = crate::paths_from_args([uri.to_string()], Path::new("/"));
+                            if !opened.is_empty() {
+                                let _ = app.emit("open-paths", opened);
+                            }
+                        });
+                    }
                     {
                         let app = app.clone();
                         player.connect_play(move |_| emit_action(&app, "play"));
