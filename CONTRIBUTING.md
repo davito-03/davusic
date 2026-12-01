@@ -22,6 +22,8 @@ El proyecto requiere Rust 1.95 o superior. Para comprobar la sintaxis del fronte
 
 ```bash
 cargo build
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
 cargo test
 node --check frontend/app.js
 ./scripts/test-frontend.sh   # interfaz en un navegador sin ventana (Node 22+)
@@ -43,7 +45,8 @@ la compilación se hace con `cargo tauri android build --apk --ci` (véase
 
 ## Estilo
 
-- Rust: `cargo fmt` y `cargo clippy` cuando estén disponibles; mantén los mensajes de error en español.
+- Rust: `cargo fmt` y `cargo clippy` sin avisos (la CI los exige); mantén los mensajes de error en español.
+- Código de una sola plataforma: los controles multimedia comparten la API de `MediaControls` (`mpris.rs`, `smtc.rs`, `now_playing.rs`, `media_stub.rs`); añade ahí lo nuevo en lugar de repartir `cfg` por `lib.rs`.
 - Frontend: JavaScript moderno sin framework, plantillas HTML dentro de `app.js` y CSS con variables. Usa `esc()` para cualquier dato que venga de un archivo o de una API.
 - Los diálogos, textos y estados nuevos deben estar en español y seguir el tono de la interfaz existente.
 - No introduzcas dependencias nuevas si una función pequeña del propio proyecto resuelve el problema.
@@ -70,12 +73,16 @@ Incluye en la descripción:
 Antes de enviar:
 
 ```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
 cargo test
 node --check frontend/app.js
 ./scripts/test-frontend.sh
 cargo build --release
 ```
 
-La CI de GitHub ejecuta esos mismos pasos en Ubuntu. El workflow de compilaciones
+La CI de GitHub ejecuta esos mismos pasos en Ubuntu y los tests de Rust también en
+Windows. El código de Android (Kotlin) y de iOS solo se compila en
+`.github/workflows/build.yml`. El workflow de compilaciones
 (`.github/workflows/build.yml`) genera Linux, Windows y Android en runners nativos
 y publica una release con el tag `v*`.

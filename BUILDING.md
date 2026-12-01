@@ -34,7 +34,9 @@ cargo tauri build --bundles deb,appimage
 ```
 
 Los paquetes quedan en `target/release/bundle/deb/` y
-`target/release/bundle/appimage/`.
+`target/release/bundle/appimage/`. Su lanzador sale de `assets/davusic.desktop.hbs`
+(con los tipos MIME de audio para «Abrir con») y llevan la ficha AppStream
+`assets/io.github.davo.davusic.metainfo.xml`.
 
 Para instalar en el usuario actual:
 
@@ -128,8 +130,17 @@ La CI publica **`davusic-android.apk`** compilado en modo `release` con R8, reco
   guardan en las carpetas privadas de la app que resuelve Tauri (`Paths::for_app`).
 - No se ejecuta `yt-dlp`: Davusic integra un cliente **InnerTube** + extractor MP4→M4A en Rust puro para buscar en YouTube / YouTube Music, importar playlists públicas y reproducir audio AAC/M4A nativo sin binarios CLI externos.
 - El motor nativo `rodio` (AAudio) aplica ecualizador de 5 bandas, ReplayGain y transiciones gapless/crossfade también en pistas en streaming; la música local del dispositivo seleccionada mediante SAF / `<input type="file">` se reproduce con `<audio>` del sistema.
-- Las salidas de audio de escritorio, los diálogos nativos de carpetas y MPRIS no aplican en Android.
+- Las salidas de audio de escritorio y los diálogos nativos de carpetas no aplican en Android.
 - Los enlaces externos (Exportify, inicio de sesión de Spotify) se abren en el navegador del sistema con `tauri-plugin-opener`.
+- Notificación multimedia y botón «atrás»: código Kotlin propio en
+  `gen/android/app/src/main/java/io/github/davo/davusic/`, solo con APIs de la
+  plataforma (sin dependencias nuevas):
+  - `MainActivity` añade `window.DavusicAndroid` (`MediaBridge`) antes de cargar la interfaz.
+  - `DavusicMedia` lleva la `MediaSession`, el foco de audio y la pausa al desconectar
+    los auriculares; devuelve las órdenes a la interfaz con `window.__davusicNativeMedia`.
+  - `PlaybackService` es el servicio en primer plano (`mediaPlayback`) con la
+    notificación; el manifiesto declara `FOREGROUND_SERVICE` y `FOREGROUND_SERVICE_MEDIA_PLAYBACK`.
+  - El botón «atrás» lo atiende la interfaz con `app.onBackButtonPress` de Tauri.
 
 La versión de escritorio (Linux y Windows) conserva toda la funcionalidad (incluyendo `yt-dlp` opcional y conversión MP3 con `ffmpeg`).
 
@@ -161,6 +172,11 @@ Particularidades:
 - `Info.ios.plist` añade `UIBackgroundModes: audio` y el motor de audio activa la
   categoría `AVAudioSessionCategoryPlayback`, para que la música siga sonando con
   la pantalla bloqueada y con el interruptor de silencio activado.
+- `src/now_playing.rs` publica «Reproduciendo» (MediaPlayer) y atiende las órdenes
+  remotas, las interrupciones y los cambios de salida de `AVAudioSession`.
+- iOS suspende el WebView en segundo plano: la interfaz comparte la cola con el
+  motor (`set_upcoming_tracks`, `src/continuation.rs`) para que siga encadenando
+  canciones mientras tanto.
 - Igual que en Android: sin `yt-dlp`, sin diálogos nativos de carpetas y con
   streaming integrado InnerTube.
 
@@ -205,13 +221,14 @@ flujo de actualización con un puente de Tauri simulado. Necesita Node 22+.
 
 ## CI y releases
 
-- `.github/workflows/ci.yml`: tests de Rust, sintaxis del frontend, pruebas de la interfaz y build Linux.
+- `.github/workflows/ci.yml`: formato (`cargo fmt --check`), clippy con `-D warnings`,
+  tests de Rust en Linux y en Windows, sintaxis del frontend, pruebas de la interfaz y build Linux.
 - `.github/workflows/build.yml`: compila Linux, Windows, Android e iOS, sube
   artefactos y publica la release al empujar un tag `v*`.
 
 ```bash
-git tag v0.1.7
-git push origin v0.1.7
+git tag v0.1.8
+git push origin v0.1.8
 ```
 
 La release incluye `.deb`, `.AppImage`, el binario `davusic-linux-x86_64`, `.exe` (NSIS), `.msi`, `davusic-android.apk` firmada y `davusic-ios-unsigned.ipa`; con la firma del actualizador configurada, también los `.sig` y `latest.json`. Los binarios de Windows, Android e iOS se generan en GitHub Actions;
