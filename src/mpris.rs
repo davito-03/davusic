@@ -1,4 +1,5 @@
-// Servidor MPRIS en un hilo local (Rc/LocalServer no son Send).
+// Controles multimedia de Linux: servidor MPRIS en un hilo local (Rc/LocalServer
+// no son Send). Windows usa `smtc.rs`, iOS `now_playing.rs` y el resto `media_stub.rs`.
 use std::future;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -10,7 +11,7 @@ use tauri::{AppHandle, Emitter};
 use crate::audio::AudioHandle;
 
 #[derive(Clone)]
-pub struct MprisHandle {
+pub struct MediaControls {
     tx: Sender<MprisCmd>,
     enabled: bool,
 }
@@ -42,7 +43,7 @@ enum MprisCmd {
     Clear,
 }
 
-impl MprisHandle {
+impl MediaControls {
     pub fn spawn(app: AppHandle, audio: AudioHandle) -> Self {
         let (tx, rx) = unbounded();
         let thread_tx = tx.clone();
@@ -237,6 +238,12 @@ async fn command_loop(rx: Receiver<MprisCmd>, player: Rc<Player>) {
                     metadata = metadata.length(Time::from_millis((duration * 1000.0) as i64));
                 }
                 if let Some(art_url) = art_url {
+                    // Las carátulas de la caché llegan como ruta; MPRIS pide una URL.
+                    let art_url = if art_url.starts_with('/') {
+                        format!("file://{art_url}")
+                    } else {
+                        art_url
+                    };
                     metadata = metadata.art_url(art_url);
                 }
                 player.set_position(Time::ZERO);

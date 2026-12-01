@@ -6,11 +6,21 @@ mod dialogs;
 mod library;
 mod lyrics;
 mod models;
+// Controles multimedia del sistema con una misma API: MPRIS en Linux, SMTC en
+// Windows y «Reproduciendo» (pantalla de bloqueo, Centro de control) en iOS. En
+// Android los lleva la interfaz con el puente nativo de `MainActivity`.
 #[cfg(target_os = "linux")]
-mod mpris;
-#[cfg(not(target_os = "linux"))]
-#[path = "mpris_stub.rs"]
-mod mpris;
+#[path = "mpris.rs"]
+mod media_controls;
+#[cfg(target_os = "windows")]
+#[path = "smtc.rs"]
+mod media_controls;
+#[cfg(target_os = "ios")]
+#[path = "now_playing.rs"]
+mod media_controls;
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "ios")))]
+#[path = "media_stub.rs"]
+mod media_controls;
 mod net;
 mod palette;
 mod paths;
@@ -31,13 +41,13 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
 use audio::AudioHandle;
+use media_controls::MediaControls;
 use models::{
     AudioDeviceInfo, AudioSettings, Config, DownloadRequest, DownloadResult, DownloadedFile,
     ImportBundle, ImportMatch, ImportedTrack, LibraryScanResult, LibrarySnapshot, LyricsResult,
     OnlineTrack, PlaybackRequest, PlayerSnapshot, SpotifyPlaylistPage, SpotifyStatus, UserCatalog,
     WallpaperDiscovery, YoutubeToolsStatus,
 };
-use mpris::MprisHandle;
 use paths::Paths;
 use playlist_import::ExportPlaylist;
 
@@ -87,7 +97,7 @@ struct AppState {
     config: Mutex<Config>,
     library: Mutex<LibrarySnapshot>,
     audio: AudioHandle,
-    mpris: MprisHandle,
+    media: MediaControls,
     spotify_cancel: Arc<AtomicBool>,
     play_generation: AtomicU64,
     data_epoch: AtomicU64,
@@ -260,7 +270,13 @@ async fn add_and_scan_folder(
     state: tauri::State<'_, AppState>,
     raw: String,
 ) -> Result<LibraryScanResult, String> {
-    let path = PathBuf::from(&raw);
+    let mut path = PathBuf::from(&raw);
+    // Un archivo de audio arrastrado o abierto con Davusic añade su carpeta.
+    if path.is_file() {
+        if let Some(parent) = path.parent() {
+            path = parent.to_path_buf();
+        }
+    }
     if !path.is_dir() {
         return Err(format!("La carpeta no existe o no es accesible: {raw}"));
     }
@@ -379,11 +395,11 @@ async fn play_track(
     }
 
     let duration = state.audio.play(request.clone())?;
-    announce_track(&state.mpris, &state.paths, &request, duration);
+    announce_track(&state.media, &state.paths, &request, duration);
     let playing = !request.start_paused;
-    state.mpris.sync(playing, request.start_position.max(0.0));
+    state.media.sync(playing, request.start_position.max(0.0));
     let snapshot = state.audio.snapshot();
-    state.mpris.set_volume(snapshot.volume.min(1.0));
+    state.media.set_volume(snapshot.volume.min(1.0));
     Ok(serde_json::json!({
         "duration": duration,
         "playing": playing,
@@ -393,11 +409,12 @@ async fn play_track(
     }))
 }
 
-/// Carátula para MPRIS: archivo local de la caché o URL remota.
-fn mpris_art_url(paths: &Paths, cover: &str) -> Option<String> {
+/// Carátula para los controles del sistema: ruta de un archivo de la caché o URL
+/// remota. Cada plataforma la convierte a lo que necesita (MPRIS, una `file://`).
+fn artwork_location(paths: &Paths, cover: &str) -> Option<String> {
     paths
         .cover_file_from_url(cover)
-        .map(|path| format!("file://{}", path.display()))
+        .map(|path| path.to_string_lossy().to_string())
         .or_else(|| {
             if cover.starts_with("https://") || cover.starts_with("http://") {
                 Some(cover.to_string())
@@ -407,15 +424,15 @@ fn mpris_art_url(paths: &Paths, cover: &str) -> Option<String> {
         })
 }
 
-/// Publica en MPRIS la pista que empieza a sonar.
-fn announce_track(mpris: &MprisHandle, paths: &Paths, request: &PlaybackRequest, duration: f64) {
-    mpris.update_track(
+/// Publica en los controles del sistema la pista que empieza a sonar.
+fn announce_track(media: &MediaControls, paths: &Paths, request: &PlaybackRequest, duration: f64) {
+    media.update_track(
         &request.id,
         &request.title,
         &request.artist,
         &request.album,
         duration,
-        mpris_art_url(paths, &request.cover),
+        artwork_location(paths, &request.cover),
     );
 }
 
@@ -583,28 +600,28 @@ async fn search_online(
 #[tauri::command]
 fn pause_playback(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
     state.audio.pause()?;
-    state.mpris.set_playing(false);
+    state.media.set_playing(false);
     Ok(serde_json::json!({ "playing": false }))
 }
 
 #[tauri::command]
 fn resume_playback(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
     state.audio.resume()?;
-    state.mpris.set_playing(true);
+    state.media.set_playing(true);
     Ok(serde_json::json!({ "playing": true }))
 }
 
 #[tauri::command]
 fn stop_playback(state: tauri::State<'_, AppState>) -> Result<(), String> {
     state.audio.stop()?;
-    state.mpris.clear();
+    state.media.clear();
     Ok(())
 }
 
 #[tauri::command]
 fn seek_playback(state: tauri::State<'_, AppState>, position: f64) -> Result<(), String> {
     state.audio.seek(position)?;
-    state.mpris.seeked(position);
+    state.media.seeked(position);
     Ok(())
 }
 
@@ -615,17 +632,23 @@ fn set_playback_volume(
 ) -> Result<serde_json::Value, String> {
     let value = volume.clamp(0.0, 1.0);
     state.audio.volume(value as f32)?;
-    state.mpris.set_volume(value);
+    state.media.set_volume(value);
     Ok(serde_json::json!({ "volume": value }))
 }
 
+/// Estado del motor para el sondeo de la interfaz (cada medio segundo). Es
+/// asíncrono: un comando síncrono se ejecuta en el hilo principal y, mientras el
+/// hilo de audio abría un archivo o cambiaba de salida, congelaba la ventana.
 #[tauri::command]
-fn get_player_state(state: tauri::State<'_, AppState>) -> PlayerSnapshot {
-    let snapshot = state.audio.snapshot();
+async fn get_player_state(state: tauri::State<'_, AppState>) -> Result<PlayerSnapshot, String> {
+    let audio = state.audio.clone();
+    let snapshot = tauri::async_runtime::spawn_blocking(move || audio.snapshot())
+        .await
+        .unwrap_or_default();
     if !snapshot.track_id.is_empty() {
-        state.mpris.sync(snapshot.playing, snapshot.position);
+        state.media.sync(snapshot.playing, snapshot.position);
     }
-    snapshot
+    Ok(snapshot)
 }
 
 /// Repetición y aleatorio viven en la interfaz; se reflejan en MPRIS para que la
@@ -636,7 +659,7 @@ fn set_playback_modes(state: tauri::State<'_, AppState>, repeat: String, shuffle
         "all" | "one" => repeat.as_str(),
         _ => "off",
     };
-    state.mpris.set_modes(repeat, shuffle);
+    state.media.set_modes(repeat, shuffle);
 }
 
 // ---------- temas de wallpapers ----------
@@ -1392,6 +1415,8 @@ struct PlatformInfo {
     streaming: bool,
     native_dialogs: bool,
     mpris: bool,
+    /// Controles multimedia del sistema (MPRIS, SMTC, pantalla de bloqueo…).
+    media_controls: bool,
 }
 
 #[tauri::command]
@@ -1403,6 +1428,10 @@ fn get_platform_info() -> PlatformInfo {
         streaming: true,
         native_dialogs: !platform::IS_MOBILE,
         mpris: platform::IS_LINUX,
+        media_controls: platform::IS_LINUX
+            || platform::IS_WINDOWS
+            || platform::IS_IOS
+            || platform::IS_ANDROID,
     }
 }
 
@@ -1633,7 +1662,7 @@ async fn factory_reset(
 ) -> Result<FactoryResetReport, String> {
     state.spotify_cancel.store(true, Ordering::SeqCst);
     let _ = state.audio.stop();
-    state.mpris.clear();
+    state.media.clear();
     *state.config.lock() = Config::default();
     *state.library.lock() = LibrarySnapshot::default();
     state.play_generation.fetch_add(1, Ordering::SeqCst);
@@ -1981,6 +2010,27 @@ async fn install_ytdlp(state: tauri::State<'_, AppState>) -> Result<YoutubeTools
     Ok(youtube::status(&state.paths, &config))
 }
 
+/// Actualiza la copia de yt-dlp que instaló Davusic. Con `only_if_due` (revisión
+/// automática al abrir la app) solo consulta GitHub una vez por semana.
+#[tauri::command]
+async fn update_ytdlp(
+    state: tauri::State<'_, AppState>,
+    only_if_due: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let paths = state.paths.clone();
+    let only_if_due = only_if_due.unwrap_or(false);
+    let update = tauri::async_runtime::spawn_blocking(move || {
+        youtube::update_managed_ytdlp(&paths, only_if_due)
+    })
+    .await
+    .map_err(|error| format!("La actualización se interrumpió: {error}"))??;
+    let config = state.config.lock().clone();
+    Ok(serde_json::json!({
+        "update": update,
+        "tools": youtube::status(&state.paths, &config),
+    }))
+}
+
 // ---------- protocolos locales ----------
 
 fn serve_file(path: Option<PathBuf>, content_type: &str) -> tauri::http::Response<Vec<u8>> {
@@ -2102,27 +2152,27 @@ pub fn run() {
             let snapshot = library::load_cache(&setup_paths);
             let audio_settings = audio_settings_from_config(&config);
             let audio = AudioHandle::spawn(handle.clone(), setup_paths.clone(), audio_settings);
-            let mpris = MprisHandle::spawn(handle.clone(), audio.clone());
+            let media = MediaControls::spawn(handle.clone(), audio.clone());
             {
                 // Gapless y crossfade cambian de pista sin pasar por `play_track`.
-                let mpris = mpris.clone();
+                let media = media.clone();
                 let paths = setup_paths.clone();
                 audio.set_advance_hook(Arc::new(move |request, duration| {
-                    announce_track(&mpris, &paths, request, duration);
+                    announce_track(&media, &paths, request, duration);
                 }));
             }
             {
                 // Al acabar la cola la interfaz deja de sondear: sin este aviso MPRIS
                 // seguía en «Playing» con la posición congelada.
-                let mpris = mpris.clone();
-                audio.set_stop_hook(Arc::new(move |position| mpris.sync(false, position)));
+                let media = media.clone();
+                audio.set_stop_hook(Arc::new(move |position| media.sync(false, position)));
             }
             let state = AppState {
                 paths: Arc::new(setup_paths.clone()),
                 config: Mutex::new(config.clone()),
                 library: Mutex::new(snapshot),
                 audio,
-                mpris,
+                media,
                 spotify_cancel: Arc::new(AtomicBool::new(false)),
                 play_generation: AtomicU64::new(0),
                 data_epoch: AtomicU64::new(0),
@@ -2196,6 +2246,7 @@ pub fn run() {
             download_import_tracks,
             youtube_tools_status,
             install_ytdlp,
+            update_ytdlp,
             search_online,
             fetch_lyrics,
             load_user_catalog,

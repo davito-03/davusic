@@ -560,6 +560,11 @@ pub struct YoutubeToolsStatus {
     pub ffmpeg_path: String,
     pub download_dir: String,
     pub can_install: bool,
+    /// yt-dlp es la copia que instala y actualiza Davusic (no la del sistema).
+    #[serde(default)]
+    pub ytdlp_managed: bool,
+    #[serde(default)]
+    pub ytdlp_version: String,
     #[serde(default)]
     pub streaming_ready: bool,
     #[serde(default)]

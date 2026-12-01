@@ -267,6 +267,8 @@ const state = {
     unshuffled: null,
     playing: false,
     loading: false,
+    // Cargando una pista que debe quedarse en pausa (restaurar la sesión).
+    loadingPaused: false,
     statusLabel: '',
     position: 0,
     duration: 0,
@@ -334,6 +336,7 @@ function newImportState() {
     tools: null,
     toolsLoading: false,
     installing: false,
+    updatingYtdlp: false,
     result: null,
     error: '',
   };
@@ -2654,6 +2657,7 @@ function setupMediaSession() {
 }
 
 function syncMediaSession() {
+  syncAndroidMedia();
   if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
   try {
     const ms = navigator.mediaSession;
@@ -2706,6 +2710,7 @@ async function startCurrent(options = {}) {
   const requested = track.id;
   const restoreSeek = Number(options.seek) || 0;
   state.player.loading = true;
+  state.player.loadingPaused = Boolean(options.paused);
   state.player.playing = false;
   state.player.position = options.restore ? restoreSeek : 0;
   state.player.duration = track.duration || 0;
@@ -2734,6 +2739,7 @@ async function startCurrent(options = {}) {
     }
     state.player.playing = true;
     state.player.loading = false;
+    state.player.loadingPaused = false;
     state.player.statusLabel = '';
     if (!options.restore) {
       addRecent(track.id);
@@ -2756,6 +2762,7 @@ async function startCurrent(options = {}) {
   } catch (error) {
     if (state.player.trackId !== requested) return;
     state.player.loading = false;
+    state.player.loadingPaused = false;
     state.player.playing = false;
     state.player.statusLabel = '';
     updatePlayerUI();
@@ -2873,6 +2880,7 @@ async function seekTo(seconds) {
   p.position = clamp(seconds, 0, p.duration || 0);
   updatePlayerUI();
   try { await engine.seek(p.position); } catch (_) {}
+  syncAndroidMedia(true);
   scheduleSessionSave();
 }
 
@@ -3233,16 +3241,21 @@ function resetProgressDomCache() {
   progressDomCache.loading = null;
 }
 
+let pollInFlight = false;
 function startPolling() {
   const tick = async () => {
     const p = state.player;
     if (!p.trackId || (!p.playing && !p.loading)) return;
+    // Sin sondeos solapados: si el motor tarda (abriendo un archivo, cambiando de
+    // salida) no se acumulan peticiones que luego llegan todas a la vez.
+    if (pollInFlight) return;
     if (document.hidden && !p.loading) {
       hiddenPollCounter = (hiddenPollCounter + 1) % 3;
       if (hiddenPollCounter !== 0) return;
     } else {
       hiddenPollCounter = 0;
     }
+    pollInFlight = true;
     try {
       const s = await engine.read();
       if (!s) return;
@@ -3261,8 +3274,12 @@ function startPolling() {
         updateProgressOnly();
         if ((els.immersive && !els.immersive.hidden) || state.prefs.contextTab === 'lyrics') updateLyricsHighlight();
       }
+      syncAndroidMedia();
       if (nowPlaying) scheduleSessionSave();
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      pollInFlight = false;
+    }
   };
   window.setInterval(tick, 480);
 }
@@ -5473,7 +5490,8 @@ async function handleDroppedPaths(paths) {
   for (const raw of paths) {
     if (!raw) continue;
     let path = String(raw);
-    if (/\.(mp3|flac|ogg|oga|opus|m4a|aac|wav|aiff?|wv|ape)$/i.test(path)) path = path.replace(/\/[^/]*$/, '');
+    // Un archivo suelto añade su carpeta (separadores / de Linux y \ de Windows).
+    if (/\.(mp3|flac|ogg|oga|opus|m4a|aac|wav|aiff?|wv|ape)$/i.test(path)) path = path.replace(/[\\/][^\\/]*$/, '');
     try {
       const result = await inv('add_folder_path', { path });
       if (result) last = result;
@@ -5860,6 +5878,8 @@ async function checkForUpdates({ silent = false } = {}) {
 
 function scheduleUpdateCheck() {
   if (!IS_TAURI || state.prefs.updateAuto === false) return;
+  // La revisión de yt-dlp lleva su propio control semanal en el backend.
+  window.setTimeout(() => { maybeAutoUpdateYtdlp(); }, 45000);
   if (Date.now() - (Number(state.prefs.updateCheckedAt) || 0) < UPDATE_CHECK_INTERVAL) return;
   window.setTimeout(() => { checkForUpdates({ silent: true }); }, 7000);
 }
@@ -6274,6 +6294,7 @@ function handleDocumentClick(event) {
   if (target.closest('[data-import-url]')) { importPlaylistUrl(); return; }
   if (target.closest('[data-import-text]')) { importPlaylistText(); return; }
   if (target.closest('[data-install-ytdlp]')) { installYtdlp(); return; }
+  if (target.closest('[data-update-ytdlp]')) { updateYtdlp(); return; }
   if (target.closest('[data-import-match]')) { startImportMatching(); return; }
   if (target.closest('[data-import-save]')) { commitImportedStreams(); return; }
   if (target.closest('[data-import-download]')) { commitImportedStreams(); return; }
@@ -6673,22 +6694,22 @@ function handleGlobalKeydown(event) {
   }
 
   if (key === 'Escape') {
-    if (sleepMenuEl() && !sleepMenuEl().hidden) { closeSleepMenu(); return; }
-    if (els.immersive && !els.immersive.hidden) { closeImmersive(); return; }
-    if (els.trackMenu && !els.trackMenu.hidden) { closeMenus(); return; }
-    if (els.addMenu && !els.addMenu.hidden) { closeMenus(); return; }
-    if (els.importModal && !els.importModal.hidden) { closeImportModal(); return; }
-    if (els.playlistModal && !els.playlistModal.hidden) { closePlaylistModal(); return; }
-    if (els.palette && !els.palette.hidden) { closePalette(); return; }
-    if ((els.settingsSheet && !els.settingsSheet.hidden) || (els.shortcutsSheet && !els.shortcutsSheet.hidden)) { closeSheets(); return; }
-    if (els.contextPanel.classList.contains('is-open')) {
-      closeContextPanel();
-      return;
-    }
+    if (closeTopLayer()) return;
     if (target === els.searchInput && els.searchInput.value) { clearSearch({ keepView: false }); return; }
   }
 
   if (isEditableTarget(target)) return;
+  // Atrás/adelante como en un navegador: teclas dedicadas y Alt + flechas.
+  if (key === 'BrowserBack' || (event.altKey && key === 'ArrowLeft')) {
+    event.preventDefault();
+    if (!closeTopLayer()) goBack();
+    return;
+  }
+  if (key === 'BrowserForward' || (event.altKey && key === 'ArrowRight')) {
+    event.preventDefault();
+    goForward();
+    return;
+  }
   if ((key === 'Delete' || key === 'Backspace') && target instanceof Element) {
     const queueItem = target.closest('[data-queue-index]');
     if (queueItem) {
@@ -8479,12 +8500,21 @@ function importToolsInner() {
   if (!tools) {
     return `<span class="import-tools__item is-ok">${icon('check')} Streaming integrado disponible</span>`;
   }
+  if (state.import.updatingYtdlp) {
+    return `<span class="import-tools__item is-work"><span class="spinner"></span> Buscando una versión nueva de yt-dlp…</span>`;
+  }
   if (tools.ytdlp) {
-    const yt = `<span class="import-tools__item is-ok">${icon('check')} yt-dlp</span>`;
+    const version = tools.ytdlp_version ? ` <span class="import-tools__version">${esc(tools.ytdlp_version)}</span>` : '';
+    const yt = `<span class="import-tools__item is-ok">${icon('check')} yt-dlp${version}</span>`;
     const ff = tools.ffmpeg
       ? `<span class="import-tools__item is-ok">${icon('check')} ffmpeg</span>`
       : `<span class="import-tools__item is-bad">${icon('x')} ffmpeg no disponible</span>`;
-    return `${yt}${ff}<span class="import-tools__spacer"></span>`;
+    // Solo la copia que instaló Davusic se actualiza desde aquí; la del sistema
+    // (pacman, winget, pip…) se actualiza con su propio gestor.
+    const update = tools.ytdlp_managed
+      ? `<button class="btn btn--ghost" data-update-ytdlp title="Descarga la última versión verificada de yt-dlp">${icon('refresh')} Actualizar yt-dlp</button>`
+      : '';
+    return `${yt}${ff}<span class="import-tools__spacer"></span>${update}`;
   }
   if (tools.streaming_ready) {
     const mode = `<span class="import-tools__item is-ok">${icon('check')} Streaming integrado listo</span>`;
@@ -8557,6 +8587,32 @@ async function installYtdlp() {
     updateImportToolsDom();
     if (state.import.step === 'review' || state.import.step === 'matches') renderImport();
   }
+}
+
+/* yt-dlp se queda viejo enseguida (YouTube cambia a menudo): la copia que instala
+   Davusic se revisa como mucho una vez por semana, solo si está activada la
+   búsqueda automática de actualizaciones, y también se puede pedir a mano. */
+async function updateYtdlp({ silent = false } = {}) {
+  if (!IS_TAURI || state.import.updatingYtdlp || state.import.installing) return;
+  state.import.updatingYtdlp = !silent;
+  if (!silent) updateImportToolsDom();
+  try {
+    const result = await inv('update_ytdlp', { onlyIfDue: silent });
+    if (result?.tools) state.import.tools = result.tools;
+    if (!silent) toast(esc(result?.update?.message || 'yt-dlp está al día.'), 'check', 4200);
+    else if (result?.update?.updated) toast(`${esc(result.update.message)} El streaming seguirá funcionando aunque YouTube cambie.`, 'download', 4600);
+  } catch (error) {
+    if (!silent) toast(`No se pudo actualizar yt-dlp. ${esc(error?.message || error || '')}`, 'bell', 6000);
+  } finally {
+    state.import.updatingYtdlp = false;
+    updateImportToolsDom();
+  }
+}
+
+async function maybeAutoUpdateYtdlp() {
+  if (!IS_TAURI || state.runtime?.mobile || state.prefs.updateAuto === false) return;
+  const tools = await refreshYtdlpTools();
+  if (tools?.ytdlp_managed) updateYtdlp({ silent: true });
 }
 
 function importProgressPayload(stage, label, done, total, extra = {}) {
@@ -10373,32 +10429,155 @@ async function bindTauriEvents() {
     // publica el valor en MPRIS, que si no seguía mostrando el anterior.
     ensureEngineVolume();
   });
-  onEvent('mpris-action', (event) => {
-    const payload = event?.payload || {};
-    const action = String(payload.action || payload || '');
-    if (action === 'play') { if (!state.player.playing) togglePlay(); }
-    else if (action === 'pause') { if (state.player.playing) togglePlay(); }
-    else if (action === 'playpause') togglePlay();
-    else if (action === 'next') nextTrack(true);
-    else if (action === 'previous') previousTrack();
-    else if (action === 'stop') {
-      state.player.playing = false;
-      engine.pause().catch(() => {});
-      updatePlayerUI();
-    }
-    else if (action === 'seek') seekTo(Number(payload.position) || 0);
-    else if (action === 'seek-relative') seekTo(state.player.position + (Number(payload.offset) || 0));
-    else if (action === 'loop-off' || action === 'loop-all' || action === 'loop-one') {
-      state.player.repeat = action.slice(5);
-      clearBackendNextQueue();
-      if (state.player.playing) prefetchUpcoming();
-      updatePlayerUI();
+  onEvent('mpris-action', (event) => handleMediaAction(event?.payload || {}));
+}
+
+/* Órdenes de los controles multimedia del sistema: MPRIS (Linux), SMTC (Windows),
+   «Reproduciendo» (iOS) y la notificación de Android. Con `handled` el motor nativo
+   ya obedeció (iOS en segundo plano, una llamada, auriculares desconectados) y la
+   interfaz solo se pone al día sin volver a tocar el motor. */
+function handleMediaAction(payload = {}) {
+  const action = String(payload.action || payload || '');
+  if (payload.handled) {
+    if (action === 'play' || action === 'pause') {
+      setPlaying(action === 'play');
       scheduleSessionSave();
-      syncPlaybackModes();
+    } else if (action === 'seek') {
+      state.player.position = clamp(Number(payload.position) || 0, 0, state.player.duration || 0);
+      updateProgressOnly();
+      updateLyricsHighlight(true);
+      syncAndroidMedia(true);
+      scheduleSessionSave();
     }
-    else if (action === 'shuffle-on') setShuffle(true);
-    else if (action === 'shuffle-off') setShuffle(false);
-  });
+    return;
+  }
+  if (action === 'play') { if (!state.player.playing) togglePlay(); }
+  else if (action === 'pause') { if (state.player.playing) togglePlay(); }
+  else if (action === 'playpause') togglePlay();
+  else if (action === 'next') nextTrack(true);
+  else if (action === 'previous') previousTrack();
+  else if (action === 'stop') {
+    state.player.playing = false;
+    engine.pause().catch(() => {});
+    updatePlayerUI();
+  }
+  else if (action === 'seek') seekTo(Number(payload.position) || 0);
+  else if (action === 'seek-relative') seekTo(state.player.position + (Number(payload.offset) || 0));
+  else if (action === 'loop-off' || action === 'loop-all' || action === 'loop-one') {
+    state.player.repeat = action.slice(5);
+    clearBackendNextQueue();
+    if (state.player.playing) prefetchUpcoming();
+    updatePlayerUI();
+    scheduleSessionSave();
+    syncPlaybackModes();
+  }
+  else if (action === 'shuffle-on') setShuffle(true);
+  else if (action === 'shuffle-off') setShuffle(false);
+}
+
+/* ---------- Android: notificación multimedia y botón «atrás» ---------- */
+
+// `window.DavusicAndroid` lo añade MainActivity (MediaBridge.kt) antes de cargar la
+// interfaz; Android devuelve las órdenes llamando a esta función.
+window.__davusicNativeMedia = (payload) => handleMediaAction(payload || {});
+
+const androidMedia = { key: '', sentAt: 0, active: false };
+
+function androidBridge() {
+  const bridge = window.DavusicAndroid;
+  return bridge && typeof bridge.update === 'function' ? bridge : null;
+}
+
+/* Android solo puede descargar carátulas públicas (http/https); las de la caché
+   local (`*.localhost`) o en `data:` no le sirven. */
+function remoteArtwork(track) {
+  const src = String(coverSrc(track) || '');
+  if (!/^https?:\/\//i.test(src)) return '';
+  return /^https?:\/\/[^/]*localhost(?::\d+)?\//i.test(src) ? '' : src;
+}
+
+/* Estado para la notificación, la pantalla de bloqueo y el foco de audio. Mientras
+   carga la siguiente canción cuenta como «sonando» para que Android no saque a
+   Davusic del primer plano entre pista y pista (después no podría volver). */
+function syncAndroidMedia(force = false) {
+  const bridge = androidBridge();
+  if (!bridge) return;
+  const track = currentTrack();
+  const p = state.player;
+  if (!track) {
+    if (androidMedia.active) {
+      androidMedia.active = false;
+      androidMedia.key = '';
+      try { bridge.clear(); } catch (_) {}
+    }
+    return;
+  }
+  const playing = Boolean(p.playing || (p.loading && !p.loadingPaused));
+  const artwork = remoteArtwork(track);
+  const key = [track.id, track.title, track.artist, track.album, Math.round(p.duration || 0), playing ? 1 : 0, artwork].join('\u0001');
+  const now = Date.now();
+  // Android extrapola la posición: basta con avisar de los cambios y corregirla de vez en cuando.
+  if (!force && key === androidMedia.key && (!playing || now - androidMedia.sentAt < 15000)) return;
+  androidMedia.key = key;
+  androidMedia.sentAt = now;
+  androidMedia.active = true;
+  try {
+    bridge.update(JSON.stringify({
+      title: track.title || 'Davusic',
+      artist: track.artist || '',
+      album: track.album || '',
+      duration: Number(p.duration) || 0,
+      position: Number(p.position) || 0,
+      playing,
+      artwork,
+    }));
+  } catch (_) {}
+}
+
+/* Cierra lo que esté encima (menús, hojas, inmersivo, panel…). Lo comparten Escape,
+   el botón «atrás» de Android y el botón lateral del ratón. */
+function closeTopLayer() {
+  if (els.factoryResetModal && !els.factoryResetModal.hidden) { closeFactoryResetModal(); return true; }
+  if (sleepMenuEl() && !sleepMenuEl().hidden) { closeSleepMenu(); return true; }
+  if (els.immersive && !els.immersive.hidden) { closeImmersive(); return true; }
+  if (els.trackMenu && !els.trackMenu.hidden) { closeMenus(); return true; }
+  if (els.addMenu && !els.addMenu.hidden) { closeMenus(); return true; }
+  if (els.importModal && !els.importModal.hidden) { closeImportModal(); return true; }
+  if (els.playlistModal && !els.playlistModal.hidden) { closePlaylistModal(); return true; }
+  if (els.palette && !els.palette.hidden) { closePalette(); return true; }
+  if ((els.settingsSheet && !els.settingsSheet.hidden) || (els.shortcutsSheet && !els.shortcutsSheet.hidden)) { closeSheets(); return true; }
+  if (els.contextPanel?.classList.contains('is-open')) { closeContextPanel(); return true; }
+  return false;
+}
+
+let backButtonListener = null;
+
+async function bindBackButton() {
+  if (!IS_TAURI || state.runtime?.os !== 'android' || typeof TAURI.app?.onBackButtonPress !== 'function') return;
+  try {
+    backButtonListener = await TAURI.app.onBackButtonPress(() => handleBackButton());
+  } catch (_) {
+    backButtonListener = null;
+  }
+}
+
+/* Antes «atrás» cerraba Davusic desde cualquier pantalla. Ahora cierra lo que esté
+   abierto, vuelve a la vista anterior y, en Inicio, deja la app en segundo plano
+   (sin cortar la música). */
+function handleBackButton() {
+  if (closeTopLayer()) return;
+  if (state.nav.index > 0) { goBack(); return; }
+  if (state.view.name !== 'home') { navigate('home', {}, { replace: true }); return; }
+  const bridge = window.DavusicAndroid;
+  if (bridge && typeof bridge.moveTaskToBack === 'function') {
+    try { bridge.moveTaskToBack(); return; } catch (_) {}
+  }
+  // Sin puente nativo: se suelta el botón para que la siguiente pulsación salga.
+  const listener = backButtonListener;
+  backButtonListener = null;
+  if (listener && typeof listener.unregister === 'function') Promise.resolve(listener.unregister()).catch(() => {});
+  toast('Pulsa atrás otra vez para salir.', 'arrow-left', 2000);
+  window.setTimeout(bindBackButton, 2400);
 }
 
 /* ---------- arrastre de cola y pistas ---------- */
@@ -10655,6 +10834,16 @@ function bindUI() {
 
   document.addEventListener('click', handleDocumentClick);
   document.addEventListener('keydown', handleGlobalKeydown);
+  // Botones laterales del ratón (atrás/adelante), como en un navegador.
+  window.addEventListener('mouseup', (event) => {
+    if (event.button === 3) {
+      event.preventDefault();
+      if (!closeTopLayer()) goBack();
+    } else if (event.button === 4) {
+      event.preventDefault();
+      goForward();
+    }
+  });
   window.addEventListener('resize', () => {
     closeMenus();
     scheduleVirtualSync();
@@ -10793,6 +10982,7 @@ async function boot() {
     }
     if (IS_MOBILE) document.body.classList.add('is-mobile');
     bindUI();
+    bindBackButton();
 
     if (IS_TAURI) {
       try {

@@ -359,6 +359,82 @@ check('y quita el aviso del botón de ajustes', !(await js(`document.getElementB
 await click('[data-update-auto-toggle]');
 check('el interruptor de búsqueda automática se guarda', await js(`JSON.parse(localStorage.getItem('davusic:v1:prefs')).updateAuto === true`));
 
+console.log('\nJ · Android: notificación multimedia y botón «atrás» (puente simulado)');
+// Sobre el puente de Tauri de H: la plataforma pasa a Android, `app.onBackButtonPress`
+// guarda el manejador y `window.DavusicAndroid` (MediaBridge.kt) registra lo que recibe.
+await send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+  const invoke = window.__TAURI__.core.invoke;
+  window.__TAURI__.core.invoke = async (cmd, args) => {
+    if (cmd === 'get_platform_info') return { os: 'android', version: '0.1.7', mobile: true, streaming: true, native_dialogs: false, mpris: false, media_controls: true };
+    return invoke(cmd, args);
+  };
+  window.__backHandlers = [];
+  window.__TAURI__.app = {
+    onBackButtonPress: async (cb) => { window.__backHandlers.push(cb); return { unregister: async () => {} }; },
+  };
+  window.__androidUpdates = [];
+  window.__androidClears = 0;
+  window.DavusicAndroid = {
+    update: (json) => { window.__androidUpdates.push(JSON.parse(json)); },
+    clear: () => { window.__androidClears += 1; },
+    moveTaskToBack: () => { window.__movedToBack = true; },
+  };
+})();` });
+await load({ 'davusic:v1:prefs': { volume: 0.4, resumeSession: false, updateAuto: false } });
+const activeView = () => js(`document.querySelector('[data-nav].is-active')?.dataset.nav || ''`);
+check('arranca como Android', await js(`document.body.classList.contains('is-mobile')`));
+check('registra el manejador del botón «atrás»', (await js(`window.__backHandlers.length`)) === 1);
+await click('[data-open="playlist:demo-playlist-noche"]');
+await waitFor(`document.querySelector('.detail-title')?.textContent.includes('Frecuencias')`, 4000, 'playlist de la demo');
+await click('.detail-actions [data-play-context="playlist:demo-playlist-noche"]');
+await waitFor(`window.__androidUpdates.some((u) => u.playing)`, 6000, 'notificación sonando');
+const lastAndroid = () => js(`window.__androidUpdates[window.__androidUpdates.length - 1]`);
+await waitFor(`document.getElementById('playerbar').classList.contains('is-playing')`, 6000, 'sonando');
+const sounding = await lastAndroid();
+check('la notificación recibe la canción que suena', sounding?.title === (await text('#playerTitle')) && sounding?.playing === true, JSON.stringify(sounding));
+check('con duración y artista', sounding?.duration > 0 && typeof sounding?.artist === 'string', JSON.stringify(sounding));
+check('no envía carátulas locales que Android no puede abrir', !/localhost|^data:/.test(sounding?.artwork || ''), sounding?.artwork);
+const updatesBefore = await js(`window.__androidUpdates.length`);
+await sleep(1500);
+check('no repite el estado en cada sondeo', (await js(`window.__androidUpdates.length`)) - updatesBefore <= 2, `${(await js(`window.__androidUpdates.length`)) - updatesBefore} envíos`);
+await js(`window.__davusicNativeMedia({ action: 'pause' })`);
+await waitFor(`!document.getElementById('playerbar').classList.contains('is-playing')`, 3000, 'pausa desde la notificación');
+check('«pausa» desde la notificación pausa la música', !(await isPlaying()));
+await waitFor(`window.__androidUpdates[window.__androidUpdates.length - 1]?.playing === false`, 3000);
+check('y la notificación pasa a «en pausa»', (await lastAndroid())?.playing === false);
+await js(`window.__davusicNativeMedia({ action: 'play' })`);
+await waitFor(`document.getElementById('playerbar').classList.contains('is-playing')`, 3000, 'reanudar desde la notificación');
+check('«reproducir» desde la notificación reanuda', await isPlaying());
+await js(`window.__davusicNativeMedia({ action: 'next' })`);
+await waitFor(`window.__androidUpdates[window.__androidUpdates.length - 1]?.title !== ${JSON.stringify(sounding?.title || '')}`, 4000, 'siguiente');
+check('«siguiente» desde la notificación cambia de canción', (await lastAndroid())?.title !== sounding?.title, JSON.stringify(await lastAndroid()));
+await click('#settingsBtn');
+await waitFor(`!document.getElementById('settingsSheet').hidden`, 2000);
+await js(`window.__backHandlers[0]()`);
+check('«atrás» cierra los ajustes', await js(`document.getElementById('settingsSheet').hidden`));
+await click('[data-nav="home"]');
+await click('[data-nav="library"]');
+await waitFor(`document.querySelector('[data-nav="library"]').classList.contains('is-active')`, 2000);
+await js(`window.__backHandlers[0]()`);
+check('«atrás» vuelve a la vista anterior', (await activeView()) === 'home', await activeView());
+check('sin salir de la app', !(await js(`Boolean(window.__movedToBack)`)));
+// Vacía el historial de vistas (playlist → Inicio → Biblioteca) hasta el principio.
+for (let i = 0; i < 5 && !(await js(`document.getElementById('navBack').disabled`)); i += 1) await js(`window.__backHandlers[0]()`);
+check('el historial queda al principio sin salir', !(await js(`Boolean(window.__movedToBack)`)));
+if ((await activeView()) !== 'home') await js(`window.__backHandlers[0]()`);
+check('desde cualquier vista acaba en Inicio', (await activeView()) === 'home', await activeView());
+await js(`window.__backHandlers[0]()`);
+check('en Inicio, «atrás» deja Davusic en segundo plano', await js(`window.__movedToBack === true`));
+check('sin cortar la música', await isPlaying());
+await click('[data-nav="library"]');
+await waitFor(`document.querySelector('[data-nav="library"]').classList.contains('is-active')`, 2000);
+await js(`window.dispatchEvent(new MouseEvent('mouseup', { button: 3, bubbles: true }))`);
+check('el botón lateral del ratón también vuelve atrás', (await activeView()) === 'home', await activeView());
+await js(`window.dispatchEvent(new MouseEvent('mouseup', { button: 4, bubbles: true }))`);
+check('y el de adelante avanza', (await activeView()) === 'library', await activeView());
+await key('ArrowLeft', { altKey: true });
+check('Alt + ← vuelve atrás', (await activeView()) === 'home', await activeView());
+
 console.log('\nI · Errores de la página');
 check('sin excepciones de JavaScript', pageErrors.length === 0, pageErrors.join(' || '));
 

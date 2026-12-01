@@ -59,15 +59,52 @@ async-std = { version = "1", features = ["attributes", "unstable"] }
 [target.'cfg(any(target_os = "android", target_os = "ios", target_os = "windows"))'.dependencies]
 tauri-plugin-opener = "2"
 
+# Windows: controles multimedia del sistema (SMTC): teclas multimedia, panel
+# multimedia de Windows 10/11 y pantalla de bloqueo. Misma versión que usa Tauri.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Media",
+    "Storage",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_System_WinRT",
+] }
+
 # Android: rustls-platform-verifier exige inicializarse por JNI y, si no, aborta en la
 # primera conexión HTTPS. Usamos las raíces de Mozilla incluidas en el binario.
 [target.'cfg(target_os = "android")'.dependencies]
 webpki-root-certs = "1"
 
 # iOS: sesión de audio en modo «playback» para sonar con el interruptor de silencio
-# activado y seguir reproduciendo en segundo plano.
+# activado y seguir reproduciendo en segundo plano; «Reproduciendo» en la pantalla
+# de bloqueo, órdenes remotas (auriculares, CarPlay) e interrupciones (`now_playing.rs`).
 [target.'cfg(target_os = "ios")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
 objc2-avf-audio = { version = "0.3", default-features = false, features = ["std", "AVAudioSession", "AVAudioSessionTypes"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "objc2"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "NSData",
+    "NSDictionary",
+    "NSNotification",
+    "NSObject",
+    "NSOperation",
+    "NSString",
+    "NSValue",
+] }
+objc2-media-player = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "MPMediaItem",
+    "MPNowPlayingInfoCenter",
+    "MPRemoteCommand",
+    "MPRemoteCommandCenter",
+    "MPRemoteCommandEvent",
+] }
+
 
 [profile.release]
 codegen-units = 1

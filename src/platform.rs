@@ -8,6 +8,23 @@ pub const IS_MOBILE: bool = IS_ANDROID || IS_IOS;
 pub const IS_WINDOWS: bool = cfg!(target_os = "windows");
 pub const IS_LINUX: bool = cfg!(target_os = "linux");
 
+/// `Command` para herramientas de consola (yt-dlp, ffmpeg, curl, wget).
+///
+/// Davusic es una aplicación gráfica sin consola en Windows: sin
+/// `CREATE_NO_WINDOW`, cada búsqueda o reproducción con yt-dlp abría durante un
+/// instante una ventana negra de símbolo del sistema.
+pub fn console_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 pub fn os_name() -> &'static str {
     if IS_WINDOWS {
         "windows"

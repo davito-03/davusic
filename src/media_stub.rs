@@ -1,13 +1,14 @@
-// Integración MPRIS desactivada fuera de Linux. La API es la misma que la
-// implementación real para que el resto del backend no necesite cfg.
+// Controles multimedia del sistema desactivados (Android, macOS…). La API es la
+// misma que en Linux (MPRIS), Windows (SMTC) e iOS para que el resto del backend
+// no necesite `cfg`. En Android los gestiona la interfaz con el puente nativo.
 use tauri::AppHandle;
 
 use crate::audio::AudioHandle;
 
 #[derive(Clone)]
-pub struct MprisHandle;
+pub struct MediaControls;
 
-impl MprisHandle {
+impl MediaControls {
     pub fn spawn(_app: AppHandle, _audio: AudioHandle) -> Self {
         Self
     }

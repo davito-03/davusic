@@ -5,7 +5,6 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -78,15 +77,14 @@ fn which(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn which_executable(name: &str) -> Option<PathBuf> {
-    which(&executable_name(name))
-}
-
 pub fn status(paths: &Paths, config: &crate::models::Config) -> YoutubeToolsStatus {
     let ytdlp = find_tool(paths, "yt-dlp");
     let ffmpeg = find_tool(paths, "ffmpeg");
-    let can_install = !crate::platform::IS_MOBILE
-        && (which_executable("curl").is_some() || which_executable("wget").is_some());
+    // La descarga usa el cliente HTTPS de Davusic: no hace falta curl ni wget.
+    let can_install = !crate::platform::IS_MOBILE;
+    let managed = ytdlp
+        .as_ref()
+        .is_some_and(|path| *path == managed_ytdlp(paths));
     let (backend, message) = if crate::platform::IS_MOBILE {
         (
             "innertube",
@@ -119,6 +117,12 @@ pub fn status(paths: &Paths, config: &crate::models::Config) -> YoutubeToolsStat
             .unwrap_or_default(),
         download_dir: download_dir(config, paths).to_string_lossy().to_string(),
         can_install,
+        ytdlp_managed: managed,
+        ytdlp_version: if managed {
+            managed_ytdlp_version(paths).unwrap_or_default()
+        } else {
+            String::new()
+        },
         streaming_ready: true,
         backend: backend.to_string(),
         message: message.to_string(),
@@ -134,57 +138,254 @@ pub fn install_ytdlp(paths: &Paths) -> Result<String, String> {
     }
     fs::create_dir_all(&paths.tools)
         .map_err(|error| format!("No se pudo crear la carpeta de herramientas: {error}"))?;
-    let target = paths.tools.join(executable_name("yt-dlp"));
+    let target = managed_ytdlp(paths);
     if target.is_file() {
         return Ok(target.to_string_lossy().to_string());
     }
-    let tmp = paths.tools.join("yt-dlp.download");
-    let url = if cfg!(target_os = "windows") {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
-    } else if cfg!(target_os = "macos") {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
-    } else {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
-    };
-    if which_executable("curl").is_some() {
-        let output = Command::new("curl")
-            .args([
-                "-L",
-                "--fail",
-                "--connect-timeout",
-                "20",
-                "--max-time",
-                "180",
-                "--silent",
-                "--show-error",
-                "-o",
-            ])
-            .arg(&tmp)
-            .arg(url)
-            .output()
-            .map_err(|error| format!("No se pudo ejecutar curl: {error}"))?;
-        if !output.status.success() {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!(
-                "La descarga de yt-dlp falló: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-    } else if which_executable("wget").is_some() {
-        let output = Command::new("wget")
-            .args(["-q", "-O"])
-            .arg(&tmp)
-            .arg(url)
-            .output()
-            .map_err(|error| format!("No se pudo ejecutar wget: {error}"))?;
-        if !output.status.success() {
-            let _ = fs::remove_file(&tmp);
-            return Err("La descarga de yt-dlp falló. Revisa tu conexión.".into());
-        }
-    } else {
-        return Err("Necesitas curl o wget para instalar yt-dlp.".into());
-    }
+    let release = latest_ytdlp_release()?;
+    replace_managed_ytdlp(paths, &release)?;
+    Ok(target.to_string_lossy().to_string())
+}
 
+/// Resultado de buscar una versión nueva de la copia de yt-dlp de Davusic.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct YtdlpUpdate {
+    pub updated: bool,
+    pub version: String,
+    pub message: String,
+}
+
+/// Cada cuánto se busca solo una versión nueva de la copia de yt-dlp de Davusic.
+/// YouTube cambia a menudo y un yt-dlp antiguo deja de encontrar el audio.
+const YTDLP_AUTO_UPDATE_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Ruta de la copia de yt-dlp que instala y mantiene Davusic.
+pub fn managed_ytdlp(paths: &Paths) -> PathBuf {
+    paths.tools.join(executable_name("yt-dlp"))
+}
+
+fn ytdlp_version_file(paths: &Paths) -> PathBuf {
+    paths.tools.join("yt-dlp.version")
+}
+
+/// Versión de la copia de Davusic según la última instalación (`tag` de la release).
+pub fn managed_ytdlp_version(paths: &Paths) -> Option<String> {
+    let raw = fs::read_to_string(ytdlp_version_file(paths)).ok()?;
+    let version = raw.lines().next()?.trim().to_string();
+    (!version.is_empty()).then_some(version)
+}
+
+/// Actualiza la copia de yt-dlp de Davusic si hay una release más nueva. Con
+/// `only_if_due` no hace nada hasta que pasa [`YTDLP_AUTO_UPDATE_SECS`] desde la
+/// última comprobación (para la revisión automática al abrir la app). Nunca toca
+/// un yt-dlp instalado por el sistema (pacman, winget, pip…).
+pub fn update_managed_ytdlp(paths: &Paths, only_if_due: bool) -> Result<YtdlpUpdate, String> {
+    if crate::platform::IS_MOBILE {
+        return Err("En el móvil no se usa yt-dlp.".into());
+    }
+    let target = managed_ytdlp(paths);
+    if !target.is_file() {
+        return Err(
+            "Davusic no ha instalado yt-dlp; si lo instalaste con el sistema, actualízalo con él."
+                .into(),
+        );
+    }
+    let marker = ytdlp_version_file(paths);
+    if only_if_due {
+        let age = fs::metadata(&marker)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .map(|elapsed| elapsed.as_secs());
+        if age.is_some_and(|secs| secs < YTDLP_AUTO_UPDATE_SECS) {
+            let version = managed_ytdlp_version(paths).unwrap_or_default();
+            return Ok(YtdlpUpdate {
+                updated: false,
+                version,
+                message: "yt-dlp se revisó hace poco.".into(),
+            });
+        }
+    }
+    let release = latest_ytdlp_release()?;
+    if managed_ytdlp_version(paths).as_deref() == Some(release.version.as_str()) {
+        // Renueva la fecha de la comprobación para no repetirla en una semana.
+        let _ = fs::write(&marker, format!("{}\n", release.version));
+        return Ok(YtdlpUpdate {
+            updated: false,
+            message: format!("yt-dlp ya está al día ({}).", release.version),
+            version: release.version,
+        });
+    }
+    replace_managed_ytdlp(paths, &release)?;
+    Ok(YtdlpUpdate {
+        updated: true,
+        message: format!("yt-dlp actualizado a la versión {}.", release.version),
+        version: release.version,
+    })
+}
+
+struct YtdlpRelease {
+    version: String,
+    url: String,
+    sha256: String,
+}
+
+/// Ejecutable de yt-dlp publicado para esta plataforma y arquitectura.
+fn ytdlp_asset_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        if cfg!(target_arch = "aarch64") {
+            "yt-dlp_arm64.exe"
+        } else {
+            "yt-dlp.exe"
+        }
+    } else if cfg!(target_os = "macos") {
+        "yt-dlp_macos"
+    } else if cfg!(target_arch = "aarch64") {
+        "yt-dlp_linux_aarch64"
+    } else {
+        "yt-dlp_linux"
+    }
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.chars().all(|ch| ch.is_ascii_hexdigit())
+}
+
+/// Suma SHA-256 de `asset` en un `SHA2-256SUMS` de yt-dlp (`<hash>  <archivo>`).
+fn sha256_from_sums(sums: &str, asset: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        (name == asset && is_sha256_hex(hash)).then(|| hash.to_ascii_lowercase())
+    })
+}
+
+/// Última release de yt-dlp: versión, enlace del ejecutable y su SHA-256.
+fn latest_ytdlp_release() -> Result<YtdlpRelease, String> {
+    const API: &str = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
+    const DOWNLOADS: &str = "https://github.com/yt-dlp/yt-dlp/releases/download/";
+    let client = crate::net::blocking_client()?;
+    let release: Value = client
+        .get(API)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .and_then(|response| response.error_for_status())
+        .map_err(|error| format!("No se pudo consultar la última versión de yt-dlp: {error}"))?
+        .json()
+        .map_err(|error| format!("Respuesta inesperada de GitHub: {error}"))?;
+    let version = release["tag_name"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let assets = release["assets"].as_array().cloned().unwrap_or_default();
+    let asset_named = |name: &str| {
+        assets
+            .iter()
+            .find(|asset| asset["name"].as_str() == Some(name))
+            .cloned()
+    };
+    let asset_name = ytdlp_asset_name();
+    let asset = asset_named(asset_name)
+        .ok_or_else(|| format!("La release de yt-dlp no incluye {asset_name}."))?;
+    let url = asset["browser_download_url"]
+        .as_str()
+        .filter(|url| url.starts_with(DOWNLOADS))
+        .ok_or("La release de yt-dlp no tiene un enlace de descarga válido.")?
+        .to_string();
+    // GitHub publica el SHA-256 de cada archivo; si faltara, se usa SHA2-256SUMS.
+    let sha256 = asset["digest"]
+        .as_str()
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .filter(|hash| is_sha256_hex(hash))
+        .map(str::to_ascii_lowercase)
+        .or_else(|| {
+            let sums = asset_named("SHA2-256SUMS")?;
+            let sums_url = sums["browser_download_url"].as_str()?;
+            if !sums_url.starts_with(DOWNLOADS) {
+                return None;
+            }
+            let text = client
+                .get(sums_url)
+                .send()
+                .ok()?
+                .error_for_status()
+                .ok()?
+                .text()
+                .ok()?;
+            sha256_from_sums(&text, asset_name)
+        })
+        .ok_or(
+            "yt-dlp no publica la suma SHA-256 de su ejecutable; no se instala sin verificar.",
+        )?;
+    if version.is_empty() {
+        return Err("No se pudo leer la versión de yt-dlp.".into());
+    }
+    Ok(YtdlpRelease {
+        version,
+        url,
+        sha256,
+    })
+}
+
+/// Descarga el ejecutable, comprueba su SHA-256 y lo pone en su sitio. Sin curl
+/// ni wget: el mismo cliente HTTPS de Davusic sirve en Linux y en Windows.
+fn replace_managed_ytdlp(paths: &Paths, release: &YtdlpRelease) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let target = managed_ytdlp(paths);
+    let tmp = paths.tools.join("yt-dlp.download");
+    let client = crate::net::blocking_client_builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(600))
+        .user_agent(format!("Davusic/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|error| format!("No se pudo preparar la descarga: {error}"))?;
+    let download = || -> Result<String, String> {
+        let mut response = client
+            .get(&release.url)
+            .send()
+            .and_then(|response| response.error_for_status())
+            .map_err(|error| format!("La descarga de yt-dlp falló: {error}"))?;
+        let mut file = fs::File::create(&tmp)
+            .map_err(|error| format!("No se pudo escribir yt-dlp: {error}"))?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let read = response
+                .read(&mut buffer)
+                .map_err(|error| format!("La descarga de yt-dlp se cortó: {error}"))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            file.write_all(&buffer[..read])
+                .map_err(|error| format!("No se pudo escribir yt-dlp: {error}"))?;
+        }
+        file.sync_all()
+            .map_err(|error| format!("No se pudo escribir yt-dlp: {error}"))?;
+        Ok(hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect())
+    };
+    let digest = match download() {
+        Ok(digest) => digest,
+        Err(error) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
+    };
+    if digest != release.sha256 {
+        let _ = fs::remove_file(&tmp);
+        return Err(
+            "El yt-dlp descargado no coincide con su suma SHA-256 publicada; se ha descartado."
+                .into(),
+        );
+    }
     let size = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
     if size < 1_000_000 {
         let _ = fs::remove_file(&tmp);
@@ -195,8 +396,14 @@ pub fn install_ytdlp(paths: &Paths) -> Result<String, String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
     }
-    fs::rename(&tmp, &target).map_err(|error| format!("No se pudo activar yt-dlp: {error}"))?;
-    Ok(target.to_string_lossy().to_string())
+    if let Err(error) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "No se pudo activar yt-dlp (¿se está usando ahora mismo?): {error}"
+        ));
+    }
+    let _ = fs::write(ytdlp_version_file(paths), format!("{}\n", release.version));
+    Ok(())
 }
 
 pub fn search_with_limit(
@@ -259,7 +466,7 @@ fn flat_search_with_bin(
     target: &str,
     count: usize,
 ) -> Result<Vec<MatchCandidate>, String> {
-    let output = Command::new(bin)
+    let output = crate::platform::console_command(bin)
         .args([
             "--ignore-config",
             "--no-warnings",
@@ -805,7 +1012,7 @@ fn fetch_flat_playlist_with_bin(
     bin: &Path,
     url: &str,
 ) -> Result<(String, Vec<ImportedTrack>), String> {
-    let output = Command::new(bin)
+    let output = crate::platform::console_command(bin)
         .args([
             "--ignore-config",
             "--no-warnings",
@@ -931,7 +1138,7 @@ pub fn download_one(
     };
     let ffmpeg = find_tool(paths, "ffmpeg");
     let template = dir.join("%(title)s [%(id)s].%(ext)s");
-    let mut command = Command::new(bin);
+    let mut command = crate::platform::console_command(bin);
     command.args([
         "--ignore-config",
         "--no-warnings",
@@ -1342,7 +1549,7 @@ fn fetch_audio_with_bin(
 ) -> Result<PreparedStream, String> {
     let template = paths.streams.join("%(id)s.%(ext)s");
     let format_selector = format_selector_for_codec(codec);
-    let output = Command::new(bin)
+    let output = crate::platform::console_command(bin)
         .args([
             "--ignore-config",
             "--no-warnings",
@@ -2998,6 +3205,45 @@ mod tests {
             p = b.box_end;
         }
         assert_eq!(traks, 1);
+    }
+
+    #[test]
+    fn ytdlp_checksums_are_read_per_asset() {
+        let sums = "\
+249ddb058234276bc449b9cd9492aad9f133bda5923c61a9e39983ae114ef17d  yt-dlp_linux
+622ED48023CAC1DAA52A3BF3A6AC38F03514DE214B5F0FA069389FD0F6D17E5C *yt-dlp.exe
+not-a-hash  yt-dlp_macos
+";
+        assert_eq!(
+            sha256_from_sums(sums, "yt-dlp_linux").as_deref(),
+            Some("249ddb058234276bc449b9cd9492aad9f133bda5923c61a9e39983ae114ef17d")
+        );
+        // Modo binario (`*`) y mayúsculas también valen.
+        assert_eq!(
+            sha256_from_sums(sums, "yt-dlp.exe").as_deref(),
+            Some("622ed48023cac1daa52a3bf3a6ac38f03514de214b5f0fa069389fd0f6d17e5c")
+        );
+        assert_eq!(sha256_from_sums(sums, "yt-dlp_macos"), None);
+        assert_eq!(sha256_from_sums(sums, "yt-dlp_linux_aarch64"), None);
+        assert!(ytdlp_asset_name().starts_with("yt-dlp"));
+    }
+
+    #[test]
+    #[ignore = "requiere conexión a GitHub; ejecutar manualmente con --ignored"]
+    fn live_ytdlp_install_is_verified_and_updatable() {
+        let base = std::env::temp_dir().join(format!("davusic-ytdlp-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut paths = Paths::new();
+        paths.tools = base.join("bin");
+        let installed = install_ytdlp(&paths).expect("instalación verificada");
+        assert!(Path::new(&installed).is_file());
+        let version = managed_ytdlp_version(&paths).expect("versión anotada");
+        let update = update_managed_ytdlp(&paths, false).expect("comprobación");
+        assert!(!update.updated, "recién instalado ya debería estar al día");
+        assert_eq!(update.version, version);
+        let due = update_managed_ytdlp(&paths, true).expect("revisión automática");
+        assert!(!due.updated);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
