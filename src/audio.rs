@@ -468,9 +468,10 @@ impl<S: Source> Source for Cancellable<S> {
 /// para que MPRIS y otros observadores muestren la canción que suena de verdad.
 pub type AdvanceHook = Arc<dyn Fn(&PlaybackRequest, f64) + Send + Sync>;
 
-/// Se llama cuando la reproducción se detiene sola (fin de la cola o salida de
-/// audio perdida) con la posición en la que quedó.
-pub type StopHook = Arc<dyn Fn(f64) + Send + Sync>;
+/// Se llama cuando la reproducción se detiene sola con la posición en la que quedó
+/// y, si fue el final natural de una pista, su ID (`None`: se perdió la salida de
+/// audio). Corre en el hilo de audio: no debe esperar al motor.
+pub type StopHook = Arc<dyn Fn(f64, Option<&str>) + Send + Sync>;
 
 /// Avisos del motor a quien lo observa (MPRIS).
 #[derive(Clone, Default)]
@@ -1353,7 +1354,7 @@ impl Engine {
             .as_ref()
             .map(|slot| slot.telemetry.elapsed_secs())
             .unwrap_or(0.0);
-        self.notify_stopped(position);
+        self.notify_stopped(position, None);
         if was_playing {
             let name = device.unwrap_or_else(|| "la salida predeterminada".into());
             let _ = self.app.emit(
@@ -1381,10 +1382,10 @@ impl Engine {
     }
 
     /// Avisa de que la reproducción se ha detenido sola en `position`.
-    fn notify_stopped(&self, position: f64) {
+    fn notify_stopped(&self, position: f64, ended: Option<&str>) {
         let hook = self.hooks.lock().stopped.clone();
         if let Some(hook) = hook {
-            hook(position);
+            hook(position, ended);
         }
     }
 
@@ -1461,7 +1462,8 @@ impl Engine {
                     "playback-ended",
                     serde_json::json!({ "track_id": cur.id, "duration": duration }),
                 );
-                self.notify_stopped(duration);
+                let ended = cur.id.clone();
+                self.notify_stopped(duration, Some(&ended));
             } else if playing {
                 self.last_playing = true;
             }

@@ -226,16 +226,34 @@ fn register_remote_commands(app: &AppHandle, audio: &AudioHandle, tx: &Sender<Cm
         });
     }
     // SAFETY: como arriba.
-    let skips: [(Retained<MPRemoteCommand>, &'static str); 2] = unsafe {
-        [
-            (center.nextTrackCommand(), "next"),
-            (center.previousTrackCommand(), "previous"),
-        ]
-    };
-    for (command, action) in skips {
+    let next = unsafe { center.nextTrackCommand() };
+    {
         let app = app.clone();
-        add_handler(&command, move |_| {
-            emit_action(&app, serde_json::json!({ "action": action }));
+        add_handler(&next, move |_| {
+            // Con la lista que dejó la interfaz el motor salta solo, aunque iOS
+            // tenga suspendido el WebView; si no, decide la interfaz.
+            if !crate::skip_to_next_natively(&app) {
+                emit_action(&app, serde_json::json!({ "action": "next" }));
+            }
+            MPRemoteCommandHandlerStatus::Success
+        });
+    }
+    // SAFETY: como arriba.
+    let previous = unsafe { center.previousTrackCommand() };
+    {
+        let (app, audio, tx) = (app.clone(), audio.clone(), tx.clone());
+        add_handler(&previous, move |_| {
+            // Como en la interfaz: pasados 3 s, «anterior» vuelve al principio.
+            let snapshot = audio.snapshot();
+            if !snapshot.track_id.is_empty() && snapshot.position > 3.0 && audio.seek(0.0).is_ok() {
+                let _ = tx.send(Cmd::Seeked(0.0));
+                emit_action(
+                    &app,
+                    serde_json::json!({ "action": "seek", "position": 0.0, "handled": true }),
+                );
+            } else {
+                emit_action(&app, serde_json::json!({ "action": "previous" }));
+            }
             MPRemoteCommandHandlerStatus::Success
         });
     }

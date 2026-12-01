@@ -214,7 +214,7 @@ pub struct UserCatalog {
     pub playlists: Vec<serde_json::Value>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PlaybackRequest {
     #[serde(default)]
     pub id: String,

@@ -3110,6 +3110,48 @@ function clearBackendNextQueue() {
   if (IS_TAURI) {
     inv('clear_next_track').catch(() => {});
   }
+  syncNativeUpcoming();
+}
+
+/* iOS suspende el WebView en segundo plano aunque el audio nativo siga sonando y
+   esta cola dejaba de avanzar. Se comparte con el motor la lista de lo que viene
+   (en el orden en que sonaría) para que encadene las siguientes por su cuenta;
+   la interfaz se pone al día al despertar con `playback-advanced`. */
+let nativeUpcomingKey = '';
+function nativeUpcomingRequests() {
+  const p = state.player;
+  const current = currentTrack();
+  if (!current || !p.queue.length || sleepTimer.mode === 'track' || usesBrowserAudio(current)) return [];
+  const out = [];
+  if (p.repeat === 'one') {
+    for (let i = 0; i < 12; i += 1) out.push(playbackRequest(current));
+    return out;
+  }
+  let idx = p.index;
+  const limit = Math.min(40, p.repeat === 'all' ? p.queue.length * 2 : p.queue.length);
+  for (let step = 0; step < limit; step += 1) {
+    idx += 1;
+    if (idx >= p.queue.length) {
+      if (p.repeat !== 'all') break;
+      idx = 0;
+    }
+    const track = trackFromId(p.queue[idx]);
+    // El motor nativo no puede abrir archivos del selector (blob) ni la demo.
+    if (!track || usesBrowserAudio(track)) break;
+    out.push(playbackRequest(track));
+  }
+  return out;
+}
+
+function syncNativeUpcoming(force = false) {
+  if (!IS_TAURI || state.runtime?.os !== 'ios') return;
+  const requests = nativeUpcomingRequests();
+  const key = `${state.player.trackId || ''}|${requests.map((r) => r.id).join(',')}`;
+  // Sin cambios no se reenvía, salvo tras un cambio de pista (señal de que la
+  // interfaz sigue despierta y el motor no debe adelantarse).
+  if (key === nativeUpcomingKey && !force) return;
+  nativeUpcomingKey = key;
+  inv('set_upcoming_tracks', { requests }).catch(() => {});
 }
 
 function upcomingTrackIndices(count = 2) {
@@ -3164,6 +3206,7 @@ function prefetchOneStream(track) {
 }
 
 function prefetchUpcoming() {
+  syncNativeUpcoming(true);
   const p = state.player;
   const indices = upcomingTrackIndices(2);
   if (!indices.length) return;
@@ -10403,9 +10446,18 @@ async function bindTauriEvents() {
   });
   // Davusic ya estaba abierto y se abrieron archivos con él («Abrir con»).
   onEvent('open-paths', (event) => openExternalPaths(event?.payload));
-  onEvent('playback-ended', (event) => {
+  onEvent('playback-ended', async (event) => {
     const tid = event?.payload?.track_id;
-    if (!state.player.loading && (!tid || tid === state.player.trackId)) handleTrackEnded();
+    if (state.player.loading || (tid && tid !== state.player.trackId)) return;
+    // En iOS el motor pudo seguir solo con la siguiente mientras el WebView estaba
+    // suspendido: si ya suena otra, llegará `playback-advanced` y no hay que repetirla.
+    if (tid && state.runtime?.os === 'ios') {
+      try {
+        const now = await engine.read();
+        if (now?.track_id && now.track_id !== tid) return;
+      } catch (_) {}
+    }
+    handleTrackEnded();
   });
   onEvent('playback-advanced', (event) => {
     const payload = event?.payload || {};

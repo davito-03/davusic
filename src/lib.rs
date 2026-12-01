@@ -2,6 +2,7 @@
 
 mod audio;
 mod backup;
+mod continuation;
 mod dialogs;
 mod library;
 mod lyrics;
@@ -101,6 +102,7 @@ struct AppState {
     spotify_cancel: Arc<AtomicBool>,
     play_generation: AtomicU64,
     data_epoch: AtomicU64,
+    continuation: continuation::Continuation,
 }
 
 fn read_config(paths: &Paths) -> Config {
@@ -604,6 +606,180 @@ async fn queue_next_track(
 #[tauri::command]
 fn clear_next_track(state: tauri::State<'_, AppState>) {
     state.audio.clear_queued();
+}
+
+// ---------- continuación nativa (iOS) ----------
+
+/// Cuánto se espera a que la interfaz encole la siguiente canción antes de que lo
+/// haga el motor: si está despierta responde en milisegundos.
+const CONTINUATION_GRACE: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// Lista de las canciones que la interfaz espera que suenen después (solo la envía
+/// en iOS, donde el sistema suspende el WebView en segundo plano). Vacía, desactiva
+/// la continuación nativa.
+#[tauri::command]
+fn set_upcoming_tracks(state: tauri::State<'_, AppState>, requests: Vec<PlaybackRequest>) {
+    state.continuation.set(requests);
+}
+
+/// Resuelve y descarga (si es streaming) una petición para el motor. Bloquea: se
+/// llama desde hilos propios.
+fn prepare_request(
+    paths: &Paths,
+    codec: &str,
+    request: PlaybackRequest,
+) -> Result<PlaybackRequest, String> {
+    let mut request = request;
+    request.start_paused = false;
+    request.start_position = 0.0;
+    if request.path.trim().is_empty() && !request.uri.trim().is_empty() {
+        request.path = request.uri.clone();
+    }
+    if youtube::needs_prepare(&request) {
+        let hint = if request.path.trim().is_empty() {
+            request.uri.clone()
+        } else {
+            request.path.clone()
+        };
+        let prepared = youtube::prepare_playback_with_codec(
+            paths,
+            &hint,
+            &request.title,
+            &request.artist,
+            request.duration,
+            codec,
+        )?;
+        request.path = prepared.path.to_string_lossy().to_string();
+        if prepared.duration > 0.0 {
+            request.duration = prepared.duration;
+        }
+        if request.cover.is_empty() && !prepared.cover.is_empty() {
+            request.cover = prepared.cover;
+        }
+    }
+    Ok(request)
+}
+
+/// Empieza a sonar en el motor una canción de la lista sin pasar por la interfaz y
+/// se lo cuenta con `playback-advanced`, el mismo evento que el gapless.
+fn play_natively(app: &AppHandle, request: PlaybackRequest) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    state.play_generation.fetch_add(1, Ordering::SeqCst);
+    let duration = state.audio.play(request.clone())?;
+    announce_track(&state.media, &state.paths, &request, duration);
+    state.media.sync(true, 0.0);
+    let _ = app.emit(
+        "playback-advanced",
+        serde_json::json!({ "track_id": request.id, "duration": duration, "native": true }),
+    );
+    continue_after(app, &request.id);
+    Ok(())
+}
+
+/// Tras empezar `started`, si la interfaz no encola la siguiente a tiempo (está
+/// suspendida), la prepara y la encola el motor para el gapless.
+fn continue_after(app: &AppHandle, started: &str) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let Some((next, generation)) = state.continuation.advance_past(started) else {
+        return;
+    };
+    let app = app.clone();
+    let started = started.to_string();
+    let _ = std::thread::Builder::new()
+        .name("davusic-continuation".into())
+        .spawn(move || {
+            std::thread::sleep(CONTINUATION_GRACE);
+            let state = app.state::<AppState>();
+            // La interfaz respondió: ya decidió (y encoló) la siguiente.
+            if state.continuation.generation() != generation {
+                return;
+            }
+            let snapshot = state.audio.snapshot();
+            if snapshot.track_id != started || snapshot.next_queued.is_some() {
+                return;
+            }
+            let codec = state.config.lock().youtube_codec.clone();
+            let Ok(request) = prepare_request(&state.paths, &codec, next) else {
+                return;
+            };
+            if state.continuation.generation() != generation {
+                return;
+            }
+            let snapshot = state.audio.snapshot();
+            if snapshot.track_id != started {
+                return;
+            }
+            if snapshot.ended
+                || (!snapshot.playing
+                    && snapshot.duration > 0.0
+                    && snapshot.position >= snapshot.duration - 0.5)
+            {
+                // La descarga tardó más que la canción: empieza directamente.
+                let _ = play_natively(&app, request);
+            } else {
+                let _ = state.audio.queue_next(request);
+            }
+        });
+}
+
+/// La canción terminó sin otra encadenada. Si la interfaz no reacciona a tiempo, el
+/// motor empieza la siguiente de la lista.
+fn continue_after_end(app: &AppHandle, ended: &str) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let Some((next, generation)) = state.continuation.peek() else {
+        return;
+    };
+    let play_generation = state.play_generation.load(Ordering::SeqCst);
+    let app = app.clone();
+    let ended = ended.to_string();
+    let _ = std::thread::Builder::new()
+        .name("davusic-continuation".into())
+        .spawn(move || {
+            std::thread::sleep(CONTINUATION_GRACE);
+            let state = app.state::<AppState>();
+            let awake = state.continuation.generation() != generation
+                || state.play_generation.load(Ordering::SeqCst) != play_generation;
+            // La interfaz reaccionó (empezó otra canción o mandó otra lista) o el
+            // motor ya está con otra pista.
+            if awake || state.audio.snapshot().track_id != ended {
+                return;
+            }
+            let codec = state.config.lock().youtube_codec.clone();
+            if let Ok(request) = prepare_request(&state.paths, &codec, next) {
+                let _ = play_natively(&app, request);
+            }
+        });
+}
+
+/// «Siguiente» desde la pantalla de bloqueo de iOS: con la lista de la interfaz el
+/// motor salta solo, aunque el WebView esté suspendido. `false` si no hay lista.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) fn skip_to_next_natively(app: &AppHandle) -> bool {
+    let Some(state) = app.try_state::<AppState>() else {
+        return false;
+    };
+    let Some((next, _)) = state.continuation.peek() else {
+        return false;
+    };
+    // Repetir una: la lista es la propia canción; «siguiente» lo decide la interfaz.
+    if next.id == state.audio.snapshot().track_id {
+        return false;
+    }
+    let app = app.clone();
+    std::thread::Builder::new()
+        .name("davusic-continuation".into())
+        .spawn(move || {
+            let state = app.state::<AppState>();
+            let codec = state.config.lock().youtube_codec.clone();
+            if let Ok(request) = prepare_request(&state.paths, &codec, next) {
+                let _ = play_natively(&app, request);
+            }
+        })
+        .is_ok()
 }
 
 #[tauri::command]
@@ -2232,15 +2408,23 @@ pub fn run() {
                 // Gapless y crossfade cambian de pista sin pasar por `play_track`.
                 let media = media.clone();
                 let paths = setup_paths.clone();
+                let app = handle.clone();
                 audio.set_advance_hook(Arc::new(move |request, duration| {
                     announce_track(&media, &paths, request, duration);
+                    continue_after(&app, &request.id);
                 }));
             }
             {
                 // Al acabar la cola la interfaz deja de sondear: sin este aviso MPRIS
                 // seguía en «Playing» con la posición congelada.
                 let media = media.clone();
-                audio.set_stop_hook(Arc::new(move |position| media.sync(false, position)));
+                let app = handle.clone();
+                audio.set_stop_hook(Arc::new(move |position, ended| {
+                    media.sync(false, position);
+                    if let Some(track) = ended {
+                        continue_after_end(&app, track);
+                    }
+                }));
             }
             let state = AppState {
                 paths: Arc::new(setup_paths.clone()),
@@ -2251,6 +2435,7 @@ pub fn run() {
                 spotify_cancel: Arc::new(AtomicBool::new(false)),
                 play_generation: AtomicU64::new(0),
                 data_epoch: AtomicU64::new(0),
+                continuation: continuation::Continuation::default(),
             };
             app.manage(state);
             app.manage(updates::UpdateState::default());
@@ -2298,6 +2483,7 @@ pub fn run() {
             prefetch_track,
             queue_next_track,
             clear_next_track,
+            set_upcoming_tracks,
             get_audio_settings,
             set_audio_settings,
             list_audio_devices,

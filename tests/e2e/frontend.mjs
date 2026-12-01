@@ -457,6 +457,29 @@ check('lo pide al motor nativo por su ruta', await js(`window.__playRequests.som
 check('avisa de lo que suena', (await toastsText()).includes('Canción abierta'), await toastsText());
 check('sin añadir su carpeta a la biblioteca', !(await js(`window.__tauriCalls.includes('add_folder_path')`)));
 
+console.log('\nL · iOS: la cola sigue con el WebView suspendido (puente simulado)');
+await send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+  const invoke = window.__TAURI__.core.invoke;
+  window.__upcoming = [];
+  window.__TAURI__.core.invoke = async (cmd, args) => {
+    if (cmd === 'get_platform_info') return { os: 'ios', version: '0.1.7', mobile: true, streaming: true, native_dialogs: false, mpris: false, media_controls: true };
+    if (cmd === 'take_launch_paths') return ['/m/uno.flac', '/m/dos.flac', '/m/tres.flac'];
+    if (cmd === 'open_audio_files') return args.paths.map((path, i) => ({ id: 'local-' + i, title: 'Pista ' + (i + 1), artist: 'Artista', album: 'Álbum', duration: 120, path }));
+    if (cmd === 'set_upcoming_tracks') { window.__upcoming.push(args.requests.map((r) => r.id)); return null; }
+    return invoke(cmd, args);
+  };
+})();` });
+await load({ 'davusic:v1:prefs': { volume: 0.4, resumeSession: false, updateAuto: false } });
+await waitFor(`window.__upcoming.length > 0`, 6000, 'lista para el motor');
+const upcomingNow = () => js(`window.__upcoming[window.__upcoming.length - 1]`);
+check('el motor recibe lo que viene después, en orden', JSON.stringify(await upcomingNow()) === JSON.stringify(['local-1', 'local-2']), JSON.stringify(await upcomingNow()));
+await click('#repeatBtn');
+await waitFor(`JSON.stringify(window.__upcoming[window.__upcoming.length - 1]) === JSON.stringify(['local-1', 'local-2', 'local-0', 'local-1', 'local-2', 'local-0'])`, 3000, 'repetir todo');
+check('con «repetir todo» la lista da la vuelta', JSON.stringify(await upcomingNow()) === JSON.stringify(['local-1', 'local-2', 'local-0', 'local-1', 'local-2', 'local-0']), JSON.stringify(await upcomingNow()));
+await click('#repeatBtn');
+await waitFor(`(window.__upcoming[window.__upcoming.length - 1] || []).every((id) => id === 'local-0')`, 3000, 'repetir una');
+check('con «repetir una» repite la actual', (await upcomingNow()).length > 0 && (await upcomingNow()).every((id) => id === 'local-0'), JSON.stringify(await upcomingNow()));
+
 console.log('\nI · Errores de la página');
 check('sin excepciones de JavaScript', pageErrors.length === 0, pageErrors.join(' || '));
 
