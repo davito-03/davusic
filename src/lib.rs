@@ -271,8 +271,8 @@ async fn add_and_scan_folder(
     raw: String,
 ) -> Result<LibraryScanResult, String> {
     let mut path = PathBuf::from(&raw);
-    // Un archivo de audio arrastrado o abierto con Davusic añade su carpeta.
-    if path.is_file() {
+    // Un archivo de audio arrastrado sobre la ventana añade su carpeta.
+    if path.is_file() && paths::audio_extension(&path) {
         if let Some(parent) = path.parent() {
             path = parent.to_path_buf();
         }
@@ -307,6 +307,67 @@ async fn remove_music_folder(
     *state.config.lock() = config.clone();
     let previous = state.library.lock().tracks.len();
     scan_in_background(app, state.paths.clone(), config, previous, false).await
+}
+
+// ---------- abrir archivos con Davusic ----------
+
+/// Archivos y carpetas con los que se abrió Davusic («Abrir con», `davusic canción.flac`)
+/// que la interfaz todavía no ha recogido.
+#[derive(Default)]
+struct LaunchPaths(Mutex<Vec<String>>);
+
+/// Rutas de los argumentos de la línea de órdenes: absolutas (relativas a `cwd`),
+/// también como `file://` (así las pasan los gestores de archivos con `%U`), sin
+/// opciones (`--algo`) y solo si existen.
+fn paths_from_args(args: impl IntoIterator<Item = String>, cwd: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for arg in args {
+        let arg = arg.trim();
+        if arg.is_empty() || arg.starts_with('-') {
+            continue;
+        }
+        let path = if arg.starts_with("file://") {
+            match tauri::Url::parse(arg)
+                .ok()
+                .and_then(|url| url.to_file_path().ok())
+            {
+                Some(path) => path,
+                None => continue,
+            }
+        } else {
+            let path = PathBuf::from(arg);
+            if path.is_absolute() {
+                path
+            } else {
+                cwd.join(path)
+            }
+        };
+        if path.exists() {
+            let value = path.to_string_lossy().to_string();
+            if !found.contains(&value) {
+                found.push(value);
+            }
+        }
+    }
+    found
+}
+
+#[tauri::command]
+fn take_launch_paths(launch: tauri::State<'_, LaunchPaths>) -> Vec<String> {
+    std::mem::take(&mut *launch.0.lock())
+}
+
+/// Pistas de archivos sueltos para reproducirlos sin añadirlos a la biblioteca.
+#[tauri::command]
+async fn open_audio_files(
+    state: tauri::State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<Vec<models::Track>, String> {
+    let app_paths = state.paths.clone();
+    let files: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    tauri::async_runtime::spawn_blocking(move || library::read_files(&app_paths, &files))
+        .await
+        .map_err(|error| format!("No se pudieron leer los archivos: {error}"))
 }
 
 #[tauri::command]
@@ -2107,6 +2168,20 @@ fn protocol_paths<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<Arc<Paths>> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
+    // Debe ser el primer plugin: la segunda instancia termina aquí mismo y pasa sus
+    // argumentos a la que ya está abierta.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        let opened = paths_from_args(argv.into_iter().skip(1), Path::new(&cwd));
+        if !opened.is_empty() {
+            let _ = app.emit("open-paths", opened);
+        }
+    }));
     // Móvil: abrir enlaces con el navegador del sistema. Windows: ShellExecute sin
     // pasar por `cmd.exe`, que cortaba las URL en cada `&`.
     // Actualizaciones firmadas desde las releases de GitHub (solo escritorio).
@@ -2179,6 +2254,11 @@ pub fn run() {
             };
             app.manage(state);
             app.manage(updates::UpdateState::default());
+            let cwd = std::env::current_dir().unwrap_or_default();
+            app.manage(LaunchPaths(Mutex::new(paths_from_args(
+                std::env::args().skip(1),
+                &cwd,
+            ))));
 
             if !config.folders.is_empty() {
                 let app_handle = handle.clone();
@@ -2207,6 +2287,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_local_library,
+            take_launch_paths,
+            open_audio_files,
             add_music_folder,
             add_folder_path,
             remove_music_folder,
@@ -2287,6 +2369,41 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_arguments_become_existing_absolute_paths() {
+        let root = std::env::temp_dir().join(format!("davusic-args-{}", std::process::id()));
+        let folder = root.join("Música con espacios");
+        std::fs::create_dir_all(&folder).unwrap();
+        let song = folder.join("canción #1.flac");
+        std::fs::write(&song, b"audio").unwrap();
+        let uri = tauri::Url::from_file_path(&song).unwrap().to_string();
+        assert!(
+            uri.contains("%20"),
+            "los gestores de archivos codifican la URI: {uri}"
+        );
+        let found = paths_from_args(
+            [
+                "--minimizado".to_string(),
+                "canción #1.flac".to_string(),
+                uri,
+                song.to_string_lossy().to_string(),
+                "no-existe.mp3".to_string(),
+                String::new(),
+                folder.to_string_lossy().to_string(),
+            ],
+            &folder,
+        );
+        assert_eq!(
+            found,
+            vec![
+                song.to_string_lossy().to_string(),
+                folder.to_string_lossy().to_string()
+            ],
+            "relativa, file:// y absoluta son el mismo archivo; sin opciones ni inexistentes"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn factory_reset_removes_app_data_and_keeps_tools() {

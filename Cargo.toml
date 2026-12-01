@@ -45,6 +45,10 @@ sha2 = "0.10"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 rfd = "0.17"
+# Una sola instancia: abrir Davusic otra vez (o un archivo con «Abrir con») trae
+# al frente la ventana que ya está abierta en lugar de arrancar otro reproductor
+# que pisaría su configuración, su catálogo y su salida de audio.
+tauri-plugin-single-instance = "2"
 # Actualizaciones desde GitHub Releases con firma verificada. Sin `zip`: se firman los
 # paquetes tal cual (binario, AppImage, .deb, instaladores de Windows).
 tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls"] }

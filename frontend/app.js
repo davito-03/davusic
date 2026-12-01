@@ -184,6 +184,8 @@ const state = {
   demo: { tracks: [], albums: [], artists: [], playlists: [], moods: [] },
   local: { tracks: [], albums: [], artists: [], folders: [] },
   stream: { tracks: [] },
+  // Archivos abiertos con Davusic («Abrir con») que no están en la biblioteca.
+  opened: { tracks: [], ids: [] },
   allTracks: [],
   tracksById: new Map(),
   albums: [],
@@ -977,7 +979,9 @@ function rebuildLibrary() {
   state.stream.tracks = streamTracks;
   const includeDemo = !IS_TAURI || MOBILE_PREVIEW;
   const demoTracks = includeDemo ? demo.tracks : [];
-  state.allTracks = [...demoTracks, ...local.tracks, ...streamTracks];
+  const localIds = new Set((local.tracks || []).map((t) => t.id));
+  const openedTracks = (state.opened.tracks || []).filter((t) => t && !localIds.has(t.id));
+  state.allTracks = [...demoTracks, ...local.tracks, ...openedTracks, ...streamTracks];
   const storedLyrics = state.ui.lyrics?.byId || {};
   state.allTracks.forEach((track) => {
     const cached = storedLyrics[track.id];
@@ -1145,6 +1149,9 @@ function collectContext(key) {
   } else if (kind === 'single') {
     tracks = [trackFromId(id)].filter(Boolean);
     label = tracks[0] ? tracks[0].title : 'Selección';
+  } else if (kind === 'opened') {
+    label = 'Archivos abiertos';
+    tracks = (state.opened.ids || []).map(trackFromId).filter(Boolean);
   } else if (kind === 'folder') {
     label = 'Carpeta';
     tracks = state.local.tracks;
@@ -5503,6 +5510,58 @@ async function handleDroppedPaths(paths) {
   if (last) handleLibraryResult(last);
   if (failed) toast('Alguna carpeta no se pudo añadir. Revisa que exista y tenga permisos de lectura.', 'bell', 4600);
   else toast('Música añadida a la biblioteca local.', 'folder-plus');
+}
+
+/* ---------- abrir archivos con Davusic ---------- */
+
+const AUDIO_FILE_RE = /\.(mp3|flac|ogg|oga|opus|m4a|mp4|aac|wav|aiff?|wv|ape|mpc|spx|mka)$/i;
+
+async function openLaunchPaths() {
+  if (!IS_TAURI) return;
+  try {
+    const paths = await inv('take_launch_paths');
+    if (Array.isArray(paths) && paths.length) await openExternalPaths(paths);
+  } catch (_) {}
+}
+
+/* «Abrir con Davusic» desde el gestor de archivos (o `davusic canción.flac`): los
+   archivos de audio suenan enseguida sin añadir su carpeta a la biblioteca; las
+   playlists se importan y las carpetas se añaden, como al arrastrarlas. */
+async function openExternalPaths(paths) {
+  const list = (Array.isArray(paths) ? paths : []).map((p) => String(p || '')).filter(Boolean);
+  if (!list.length || !IS_TAURI) return;
+  const audio = list.filter((p) => AUDIO_FILE_RE.test(p));
+  const others = list.filter((p) => !AUDIO_FILE_RE.test(p));
+  if (others.length) await handleDroppedPaths(others);
+  if (!audio.length) return;
+  let tracks = [];
+  try {
+    tracks = await inv('open_audio_files', { paths: audio });
+  } catch (error) {
+    toast(`No se pudieron abrir los archivos. ${esc(error?.message || error || '')}`, 'bell', 5000);
+    return;
+  }
+  const ids = [];
+  (Array.isArray(tracks) ? tracks : []).forEach((raw) => {
+    if (!raw || !raw.id) return;
+    if (!state.local.tracks.some((t) => t.id === raw.id)) {
+      const track = normalizeTrack(raw, 'local');
+      state.opened.tracks = [...state.opened.tracks.filter((t) => t.id !== track.id), track];
+    }
+    if (!ids.includes(raw.id)) ids.push(raw.id);
+  });
+  if (!ids.length) {
+    toast('Ninguno de esos archivos se puede reproducir.', 'bell', 4200);
+    return;
+  }
+  state.opened.ids = ids;
+  rebuildLibrary();
+  closeTopLayer();
+  await startContext('opened');
+  const first = trackFromId(ids[0]);
+  toast(ids.length > 1
+    ? `Sonando ${ids.length} archivos abiertos con Davusic.`
+    : `Sonando <strong>${esc(first?.title || 'el archivo')}</strong>.`, 'play', 3600);
 }
 
 function handleScanPayload(payload) {
@@ -10342,6 +10401,8 @@ async function bindTauriEvents() {
     if (!handleLibraryResult(payload)) refreshLibrary({ quiet: true });
     ensureWallpaperThemes();
   });
+  // Davusic ya estaba abierto y se abrieron archivos con él («Abrir con»).
+  onEvent('open-paths', (event) => openExternalPaths(event?.payload));
   onEvent('playback-ended', (event) => {
     const tid = event?.payload?.track_id;
     if (!state.player.loading && (!tid || tid === state.player.trackId)) handleTrackEnded();
@@ -11049,6 +11110,7 @@ async function boot() {
       bindNativeDragDrop();
       ensureWallpaperThemes();
       await restoreSession();
+      openLaunchPaths();
       scheduleUpdateCheck();
     } else {
       await restoreSession();

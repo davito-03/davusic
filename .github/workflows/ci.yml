@@ -10,7 +10,7 @@ jobs:
     name: Rust + frontend
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Dependencias de Tauri/WebKitGTK
         run: |
@@ -25,20 +25,50 @@ jobs:
             pkg-config
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+
+      - name: Formato
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Tests de Rust
         run: cargo test
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
+          package-manager-cache: false
 
       - name: Sintaxis del frontend
-        run: node --check frontend/app.js
+        run: |
+          node --check frontend/app.js
+          node --check tests/e2e/frontend.mjs
 
       - name: Pruebas de la interfaz (Chrome sin ventana)
         run: ./scripts/test-frontend.sh
 
       - name: Build release
         run: cargo build --release
+
+  # Rutas, actualizador y SMTC tienen código propio de Windows: sus tests se pasan
+  # allí y no solo se compilan en `Compilaciones`.
+  windows:
+    name: Rust en Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Tests de Rust
+        run: cargo test

@@ -21,7 +21,7 @@ jobs:
     name: Linux · deb + AppImage
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Dependencias de Tauri/WebKitGTK
         run: |
@@ -75,7 +75,7 @@ jobs:
           done
 
       - name: Guardar artefactos
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: davusic-linux
           path: |
@@ -90,7 +90,7 @@ jobs:
     name: Windows · NSIS + MSI
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -116,7 +116,7 @@ jobs:
           done
 
       - name: Guardar artefactos
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: davusic-windows
           path: |
@@ -130,16 +130,16 @@ jobs:
     name: Android · APK release
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Caché de Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v5
 
       - name: Preparar Android SDK
         run: |
@@ -230,7 +230,7 @@ jobs:
           cp "$apk" dist-android/davusic-android.apk
 
       - name: Guardar artefactos
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: davusic-android
           path: dist-android/*.apk
@@ -240,7 +240,7 @@ jobs:
     name: iOS · IPA sin firmar
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -283,7 +283,7 @@ jobs:
           ls -lh dist-ios
 
       - name: Guardar artefactos
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: davusic-ios
           path: dist-ios/*.ipa
@@ -295,9 +295,9 @@ jobs:
     needs: [linux, windows, android, ios]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -321,7 +321,7 @@ jobs:
           fi
 
       - name: Crear release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: dist/**/*
           generate_release_notes: true

@@ -1952,6 +1952,12 @@ mod tests {
 
     #[test]
     fn m3u8_export_lists_local_files_and_youtube_links() {
+        // Ruta absoluta de cada sistema: en Windows `/home/…` no lo es.
+        let local = if cfg!(windows) {
+            r"C:\Users\ana\Música\Lúa - Bajamar.flac"
+        } else {
+            "/home/ana/Música/Lúa - Bajamar.flac"
+        };
         let playlist = ExportPlaylist {
             name: "Viaje\nnocturno".into(),
             tracks: vec![
@@ -1959,7 +1965,7 @@ mod tests {
                     title: "Bajamar".into(),
                     artist: "Lúa".into(),
                     duration: 88.4,
-                    path: "/home/ana/Música/Lúa - Bajamar.flac".into(),
+                    path: local.into(),
                     ..Default::default()
                 },
                 ExportTrack {
@@ -1981,9 +1987,11 @@ mod tests {
         assert_eq!(written, 2);
         assert_eq!(
             text,
-            "#EXTM3U\n#PLAYLIST:Viaje nocturno\n\
-             #EXTINF:88,Lúa - Bajamar\n/home/ana/Música/Lúa - Bajamar.flac\n\
-             #EXTINF:-1,Vera Nox - Cromo (versión)\nhttps://www.youtube.com/watch?v=dQw4w9WgXcQ\n"
+            format!(
+                "#EXTM3U\n#PLAYLIST:Viaje nocturno\n\
+                 #EXTINF:88,Lúa - Bajamar\n{local}\n\
+                 #EXTINF:-1,Vera Nox - Cromo (versión)\nhttps://www.youtube.com/watch?v=dQw4w9WgXcQ\n"
+            )
         );
         // El propio importador la vuelve a leer igual.
         let imported = parse_text(&text, "Por defecto");

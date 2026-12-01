@@ -110,6 +110,25 @@ fn with_platform_cover(paths: &Paths, mut track: Track) -> Track {
     track
 }
 
+/// Lee las etiquetas y carátulas de archivos sueltos (abiertos con Davusic desde el
+/// gestor de archivos o la línea de órdenes) sin añadir su carpeta a la biblioteca.
+/// Las rutas se canonicalizan como en el escaneo, así que un archivo que ya está en
+/// la biblioteca conserva el mismo ID.
+pub fn read_files(paths: &Paths, files: &[PathBuf]) -> Vec<Track> {
+    let shared = ScanShared {
+        folders: parking_lot::Mutex::new(HashMap::new()),
+        images: parking_lot::Mutex::new(HashMap::new()),
+    };
+    let mut seen = HashSet::new();
+    files
+        .iter()
+        .filter(|path| path.is_file() && paths::audio_extension(path))
+        .map(|path| fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
+        .filter(|path| seen.insert(path.clone()))
+        .filter_map(|path| read_track(paths, &path, &shared))
+        .collect()
+}
+
 /// Escanea las carpetas configuradas. Si `force` es falso se reutilizan de la
 /// caché las pistas cuyos archivos no han cambiado, de modo que un arranque
 /// normal no vuelve a leer etiquetas ni a decodificar carátulas.
@@ -713,6 +732,59 @@ mod tests {
         };
         paths.ensure_layout();
         (root, paths)
+    }
+
+    /// WAV PCM mínimo (silencio) que lofty y Symphonia saben leer.
+    fn write_wav(path: &Path, seconds: u32) {
+        let rate = 8000u32;
+        let data_len = rate * seconds * 2;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+        bytes.extend_from_slice(&rate.to_le_bytes());
+        bytes.extend_from_slice(&(rate * 2).to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        bytes.resize(bytes.len() + data_len as usize, 0);
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn opened_files_are_read_without_touching_the_library() {
+        let (root, paths) = temp_paths("opened");
+        let song = root.join("Artista - Canción abierta.wav");
+        write_wav(&song, 2);
+        let image = root.join("portada.jpg");
+        fs::write(&image, b"no es audio").unwrap();
+        let tracks = read_files(
+            &paths,
+            &[
+                song.clone(),
+                image,
+                song.clone(),
+                root.join("no-existe.mp3"),
+            ],
+        );
+        assert_eq!(tracks.len(), 1, "solo el WAV, una vez: {tracks:?}");
+        let track = &tracks[0];
+        assert!(!track.id.is_empty());
+        assert!(track.duration > 1.5, "duración {}", track.duration);
+        assert_eq!(
+            PathBuf::from(&track.path),
+            fs::canonicalize(&song).unwrap(),
+            "misma ruta canónica que el escaneo"
+        );
+        assert!(
+            !paths.library_cache.exists(),
+            "no escribe la caché de la biblioteca"
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

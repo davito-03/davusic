@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Ficha para centros de software (GNOME Software, Discover…). Va dentro del .deb
+     y del AppImage en /usr/share/metainfo. -->
+<component type="desktop-application">
+  <id>io.github.davo.davusic</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Davusic</name>
+  <summary>Tu música, en tu equipo</summary>
+  <developer id="io.github.davo">
+    <name>Davo</name>
+  </developer>
+  <description>
+    <p>
+      Davusic es un reproductor de música nativo, local-first y en español. Une tu
+      biblioteca local, la búsqueda y el streaming de YouTube, las letras sincronizadas
+      y tus playlists de Spotify, YouTube Music y Exportify, sin anuncios, sin
+      telemetría y sin cuentas obligatorias.
+    </p>
+    <ul>
+      <li>Biblioteca local con FLAC, MP3, Opus, M4A, WAV y más, con escaneo incremental</li>
+      <li>Reproducción gapless y con fundido, ecualizador y ReplayGain</li>
+      <li>Letras sincronizadas, cola editable y temporizador de apagado</li>
+      <li>Importación y exportación de playlists (Exportify, M3U8, CSV)</li>
+      <li>Controles multimedia del sistema (MPRIS) y actualizaciones firmadas</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">Davusic.desktop</launchable>
+  <url type="homepage">https://github.com/davito-03/davusic</url>
+  <url type="bugtracker">https://github.com/davito-03/davusic/issues</url>
+  <url type="vcs-browser">https://github.com/davito-03/davusic</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Inicio de Davusic con la biblioteca y el reproductor</caption>
+      <image>https://raw.githubusercontent.com/davito-03/davusic/main/docs/screenshots/preview.png</image>
+    </screenshot>
+  </screenshots>
+  <provides>
+    <binary>davusic</binary>
+  </provides>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+    <control>touch</control>
+  </supports>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.8" date="2026-12-01">
+      <description>
+        <p>Controles multimedia del sistema en Windows, iOS y Android, una sola
+        instancia en escritorio, abrir archivos con Davusic y yt-dlp verificado.</p>
+      </description>
+    </release>
+    <release version="0.1.7" date="2026-11-30"/>
+  </releases>
+</component>

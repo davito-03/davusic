@@ -50,7 +50,11 @@
     "longDescription": "Davusic es un reproductor de música nativo, local-first, sin anuncios y sin telemetría. Disponible para Linux y Windows, con versiones móviles para Android e iOS.",
     "linux": {
       "deb": {
-        "depends": []
+        "depends": [],
+        "desktopTemplate": "assets/davusic.desktop.hbs",
+        "files": {
+          "/usr/share/metainfo/io.github.davo.davusic.metainfo.xml": "assets/io.github.davo.davusic.metainfo.xml"
+        }
       }
     },
     "android": {

@@ -435,6 +435,28 @@ check('y el de adelante avanza', (await activeView()) === 'library', await activ
 await key('ArrowLeft', { altKey: true });
 check('Alt + ← vuelve atrás', (await activeView()) === 'home', await activeView());
 
+console.log('\nK · Abrir archivos con Davusic (puente simulado)');
+// Escritorio otra vez: Davusic se lanzó con un archivo («Abrir con»).
+await send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+  delete window.DavusicAndroid;
+  delete window.__TAURI__.app;
+  const invoke = window.__TAURI__.core.invoke;
+  window.__playRequests = [];
+  window.__TAURI__.core.invoke = async (cmd, args) => {
+    if (cmd === 'get_platform_info') return { os: 'linux', version: '0.1.7', mobile: false, streaming: true, native_dialogs: true, mpris: true, media_controls: true };
+    if (cmd === 'take_launch_paths') return ['/home/yo/Música/Abierta.flac'];
+    if (cmd === 'open_audio_files') return [{ id: 'local-abierta', title: 'Canción abierta', artist: 'Artista suelto', album: 'Single', duration: 61, path: args.paths[0], format: 'FLAC' }];
+    if (cmd === 'play_track') { window.__playRequests.push(args.request); return { duration: 61, playing: true }; }
+    return invoke(cmd, args);
+  };
+})();` });
+await load({ 'davusic:v1:prefs': { volume: 0.4, resumeSession: false, updateAuto: false } });
+await waitFor(`document.getElementById('playerTitle').textContent.trim() === 'Canción abierta'`, 6000, 'archivo abierto');
+check('reproduce el archivo con el que se abrió Davusic', (await text('#playerTitle')) === 'Canción abierta', await text('#playerTitle'));
+check('lo pide al motor nativo por su ruta', await js(`window.__playRequests.some((r) => r.path === '/home/yo/Música/Abierta.flac' && r.title === 'Canción abierta')`));
+check('avisa de lo que suena', (await toastsText()).includes('Canción abierta'), await toastsText());
+check('sin añadir su carpeta a la biblioteca', !(await js(`window.__tauriCalls.includes('add_folder_path')`)));
+
 console.log('\nI · Errores de la página');
 check('sin excepciones de JavaScript', pageErrors.length === 0, pageErrors.join(' || '));
 

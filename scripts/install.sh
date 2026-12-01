@@ -35,7 +35,7 @@ install -Dm755 "$RELEASE_BIN" "$BIN_DIR/davusic"
 install -Dm644 "$ROOT/assets/icons/512x512.png" "$ICON_DIR/$ICON_NAME.png"
 
 mkdir -p "$APP_DIR"
-sed "s|^Exec=davusic$|Exec=\"$BIN_DIR/davusic\"|; s|^TryExec=davusic$|TryExec=$BIN_DIR/davusic|" \
+sed "s|^Exec=davusic %U$|Exec=\"$BIN_DIR/davusic\" %U|; s|^TryExec=davusic$|TryExec=$BIN_DIR/davusic|" \
   "$ROOT/assets/davusic.desktop" > "$APP_DIR/davusic.desktop"
 chmod 644 "$APP_DIR/davusic.desktop"
 
