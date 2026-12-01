@@ -62,7 +62,7 @@
     },
     "iOS": {
       "minimumSystemVersion": "14.0",
-      "frameworks": ["AVFoundation", "AudioToolbox"]
+      "frameworks": ["AVFoundation", "AudioToolbox", "MediaPlayer"]
     }
   },
   "plugins": {

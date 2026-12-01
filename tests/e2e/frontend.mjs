@@ -31,7 +31,8 @@ function check(label, ok, detail = '') {
 }
 
 async function targets() {
-  for (let i = 0; i < 50; i += 1) {
+  // Hasta 30 s: en los runners de la CI Chrome a veces tarda en abrir el puerto.
+  for (let i = 0; i < 150; i += 1) {
     try {
       const list = await (await fetch(`http://127.0.0.1:${cdpPort}/json`)).json();
       const page = list.find((t) => t.type === 'page');
